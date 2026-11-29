@@ -2607,10 +2607,15 @@ async function callMcpStdioTool(launch, toolName, args, options = {}) {
 // packages/core/dist/provisioner.js
 import { randomBytes } from "node:crypto";
 import { spawn as spawn2 } from "node:child_process";
-import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync5, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync as existsSync9, mkdirSync as mkdirSync6, readFileSync as readFileSync8, writeFileSync as writeFileSync6 } from "node:fs";
 import { cp, mkdir as mkdir2, readdir, readFile, rename, rm } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import { dirname as dirname7, isAbsolute as isAbsolute2, join as join6 } from "node:path";
+import { homedir as homedir5 } from "node:os";
+import { dirname as dirname10, isAbsolute as isAbsolute3, join as join9 } from "node:path";
+
+// packages/core/dist/hosts/agent-hosts.js
+import { existsSync as existsSync8, mkdirSync as mkdirSync5, readFileSync as readFileSync7, writeFileSync as writeFileSync5 } from "node:fs";
+import { homedir as homedir4 } from "node:os";
+import { dirname as dirname9, isAbsolute as isAbsolute2, join as join8 } from "node:path";
 
 // packages/core/dist/hosts/chatgpt-desktop.js
 import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync4, writeFileSync as writeFileSync2 } from "node:fs";
@@ -2977,627 +2982,74 @@ function syncChatGptDesktopConfig(servers, configPath = resolveChatGptConfigToml
   return { configPath, updatedServers: servers.map((s) => s.name) };
 }
 
-// packages/core/dist/provisioner.js
-function defaultConnectorHomeDir() {
-  const fromEnv = process.env.ENGIAXIS_CONNECTOR_HOME?.trim();
+// packages/core/dist/hosts/dsh.js
+import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync5, writeFileSync as writeFileSync3 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { dirname as dirname7, join as join6 } from "node:path";
+function resolveDshHomeDir() {
+  const fromEnv = process.env.DSH_HOME?.trim();
   if (fromEnv)
     return fromEnv;
-  return join6(homedir2(), ".engiaxis-connector");
+  return join6(homedir2(), ".dsh");
 }
-function createDefaultConfig(overrides = {}) {
-  const homeDir = overrides.homeDir ?? defaultConnectorHomeDir();
-  const defaultHubRoots = [];
-  if (process.env.ENGIAXIS_HUB_ROOTS) {
-    defaultHubRoots.push(...process.env.ENGIAXIS_HUB_ROOTS.split(";").map((s) => s.trim()).filter(Boolean));
-  }
-  return {
-    edition: overrides.edition ?? "suite",
-    homeDir,
-    bundledMcpDir: overrides.bundledMcpDir,
-    hubRoots: overrides.hubRoots ?? defaultHubRoots,
-    sourceArchiveBaseUrl: overrides.sourceArchiveBaseUrl ?? "https://codeload.github.com/Cai-aa",
-    sourceArchiveRef: overrides.sourceArchiveRef ?? "refs/heads/main",
-    sourceDownloadTimeoutMs: overrides.sourceDownloadTimeoutMs ?? 25e3,
-    installTimeoutMs: overrides.installTimeoutMs ?? 3e5,
-    probeTimeoutMs: overrides.probeTimeoutMs ?? 3e4,
-    uvExecutable: overrides.uvExecutable ?? "uv",
-    pythonCandidates: overrides.pythonCandidates ?? ["python", "py", "python3"],
-    executablePaths: overrides.executablePaths,
-    publicKeyPem: overrides.publicKeyPem,
-    activationApiUrl: overrides.activationApiUrl,
-    allowDevBypass: overrides.allowDevBypass ?? false,
-    codexConfigPath: overrides.codexConfigPath !== void 0 ? overrides.codexConfigPath : overrides.homeDir === void 0 ? resolveChatGptConfigTomlPath() : null
-  };
+function resolveDshProfilePatchPath(profile = "desktop") {
+  return join6(resolveDshHomeDir(), "profiles", profile, "cordis.patch.yml");
 }
-function runtimePythonPath(runtimesDir, id, platform2 = process.platform) {
-  return platform2 === "win32" ? join6(runtimesDir, id, "Scripts", "python.exe") : join6(runtimesDir, id, "bin", "python");
+function yamlQuote(value) {
+  return JSON.stringify(value);
 }
-async function readAllPythonSources(dir) {
-  const entries = await readdir(dir, { withFileTypes: true });
-  const out = [];
-  for (const entry of entries) {
-    if (entry.name === ".venv" || entry.name === "__pycache__" || entry.name === ".git" || entry.name === "node_modules")
-      continue;
-    const full = join6(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...await readAllPythonSources(full));
-    } else if (entry.name.endsWith(".py")) {
-      out.push(await readFile(full, "utf8"));
+function renderDshMcpClientPatchEntry(server) {
+  const lines = [
+    `    - id: engiaxis-mcp-${server.name}`,
+    `      name: '@deepseek-ai/dsh-mcp-client'`,
+    `      config:`,
+    `        serverName: ${yamlQuote(server.name)}`,
+    `        transport: stdio`,
+    `        command: ${yamlQuote(server.command)}`,
+    `        args:`
+  ];
+  for (const arg of server.args) {
+    lines.push(`          - ${yamlQuote(arg)}`);
+  }
+  if (server.cwd) {
+    lines.push(`        cwd: ${yamlQuote(server.cwd)}`);
+  }
+  const envEntries = Object.entries(server.env ?? {});
+  if (envEntries.length > 0) {
+    lines.push(`        env:`);
+    for (const [k, v] of envEntries) {
+      lines.push(`          ${k}: ${yamlQuote(v)}`);
     }
   }
-  return out;
+  return lines.join("\n");
 }
-function runSubprocess(argv, cwd, timeoutMs, signal) {
-  return new Promise((resolve2) => {
-    const [cmd, ...args] = argv;
-    if (!cmd) {
-      resolve2({ ok: false, notFound: true, diagnostic: "Empty command." });
-      return;
-    }
-    const child = spawn2(cmd, args, {
-      cwd,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      shell: process.platform === "win32" && (cmd === "npm" || cmd === "npx")
-    });
-    let stdout = "";
-    let stderr = "";
-    const maxBytes = 64 * 1024;
-    child.stdout?.on("data", (c) => {
-      if (stdout.length < maxBytes)
-        stdout += c.toString("utf8").slice(0, maxBytes - stdout.length);
-    });
-    child.stderr?.on("data", (c) => {
-      if (stderr.length < maxBytes)
-        stderr += c.toString("utf8").slice(0, maxBytes - stderr.length);
-    });
-    let settled = false;
-    const finish = (res) => {
-      if (settled)
-        return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      resolve2(res);
-    };
-    const onAbort = () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-      }
-      finish({ ok: false, notFound: false, diagnostic: "Operation cancelled." });
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-      }
-      finish({ ok: false, notFound: false, diagnostic: `Command timed out after ${timeoutMs}ms: ${argv.join(" ")}` });
-    }, timeoutMs);
-    timer.unref();
-    child.once("error", (err) => {
-      const code = Reflect.get(Object(err), "code");
-      finish({
-        ok: false,
-        notFound: code === "ENOENT",
-        diagnostic: err instanceof Error ? err.message : String(err)
-      });
-    });
-    child.once("close", (code) => {
-      const output = stderr.trim() || stdout.trim();
-      finish({
-        ok: code === 0,
-        notFound: false,
-        diagnostic: output || (code === 0 ? "" : `Command exited with code ${String(code)}`)
-      });
-    });
-  });
+var BEGIN_MARKER = "# >>> engiaxis-connector managed block >>>";
+var END_MARKER = "# <<< engiaxis-connector managed block <<<";
+function upsertDshCordisPatchYml(existingContent, servers) {
+  const escapedBegin = BEGIN_MARKER.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+  const escapedEnd = END_MARKER.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+  const blockPattern = new RegExp(`\\n?${escapedBegin}[\\s\\S]*?${escapedEnd}\\n?`, "g");
+  const cleaned = existingContent.replace(/\r\n/g, "\n").replace(blockPattern, "").trimEnd();
+  const renderedEntries = servers.map(renderDshMcpClientPatchEntry).join("\n\n");
+  const managedBlock = [
+    BEGIN_MARKER,
+    "- insert:",
+    renderedEntries,
+    END_MARKER
+  ].join("\n");
+  return cleaned ? `${cleaned}
+
+${managedBlock}
+` : `${managedBlock}
+`;
 }
-function validateSourceDir(dir, spec) {
-  const launch = spec.launch;
-  if (!launch)
-    return { checkOk: false, launchArgs: [] };
-  if (launch.kind === "python-module") {
-    const hasPyproject = existsSync6(join6(dir, "pyproject.toml"));
-    const hasModuleEntry = existsSync6(join6(dir, ...launch.checkFile.split("/")));
-    if (hasPyproject && hasModuleEntry) {
-      return {
-        checkOk: true,
-        launchArgs: ["-m", launch.module],
-        pythonPath: join6(dir, launch.pythonPathSubdir)
-      };
-    }
-    if (hasPyproject && existsSync6(join6(dir, "server.py"))) {
-      return {
-        checkOk: true,
-        launchArgs: [join6(dir, "server.py")],
-        pythonPath: dir
-      };
-    }
-    return {
-      checkOk: false,
-      launchArgs: ["-m", launch.module],
-      pythonPath: join6(dir, launch.pythonPathSubdir)
-    };
-  }
-  if (launch.kind === "python-script") {
-    if (!existsSync6(join6(dir, "pyproject.toml")))
-      return { checkOk: false, launchArgs: [] };
-    for (const script of launch.scripts) {
-      if (existsSync6(join6(dir, script))) {
-        return { checkOk: true, launchArgs: [join6(dir, script)], pythonPath: dir };
-      }
-    }
-    return { checkOk: false, launchArgs: [] };
-  }
-  const entry = join6(dir, ...launch.entryScript.split("/"));
-  const pkgJson = launch.packageDir ? join6(dir, launch.packageDir, "package.json") : join6(dir, "package.json");
-  const ok = existsSync6(entry) || launch.buildCommand !== void 0 && existsSync6(pkgJson);
-  return { checkOk: ok, launchArgs: [entry] };
+function syncDshProfileConfig(servers, profile = "desktop", patchPath = resolveDshProfilePatchPath(profile)) {
+  const existing = existsSync6(patchPath) ? readFileSync5(patchPath, "utf8") : "";
+  const next = upsertDshCordisPatchYml(existing, servers);
+  mkdirSync3(dirname7(patchPath), { recursive: true });
+  writeFileSync3(patchPath, next, "utf8");
+  return { configPath: patchPath, updatedServers: servers.map((s) => s.name) };
 }
-function ensureAdsBridgeConfig(runtimeDir, homeDir) {
-  const configPath = join6(runtimeDir, "bridge_config.json");
-  mkdirSync3(runtimeDir, { recursive: true });
-  if (existsSync6(configPath))
-    return configPath;
-  const token = randomBytes(32).toString("hex");
-  const payload = {
-    host: "127.0.0.1",
-    port: 48326,
-    token,
-    workspace_root: join6(homeDir, "workspaces", "ads"),
-    timeout: 60,
-    max_message_bytes: 16777216
-  };
-  mkdirSync3(payload.workspace_root, { recursive: true });
-  writeFileSync3(configPath, `${JSON.stringify(payload, null, 2)}
-`, "utf8");
-  return configPath;
-}
-function matchHostServerForAdapter(id, servers) {
-  const candidates = resolveAdapterHostServerNames(id).map((name) => servers.get(name)).filter((item) => item !== void 0);
-  if (candidates.length === 0)
-    return void 0;
-  return candidates.find((c) => c.enabled && c.commandValid) ?? candidates.find((c) => c.enabled) ?? candidates.find((c) => c.commandValid) ?? candidates[0];
-}
-function parseLoopbackHttpPort(rawUrl) {
-  if (!rawUrl)
-    return void 0;
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
-      return void 0;
-    const host = parsed.hostname.toLowerCase();
-    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]")
-      return void 0;
-    const port = Number.parseInt(parsed.port, 10);
-    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : void 0;
-  } catch {
-    return void 0;
-  }
-}
-var ConnectorProvisioner = class _ConnectorProvisioner {
-  config;
-  registryPath;
-  probeCachePath;
-  sourcesDir;
-  runtimesDir;
-  constructor(config) {
-    this.config = config;
-    this.registryPath = join6(config.homeDir, "provisioned.json");
-    this.probeCachePath = join6(config.homeDir, "host-probe-cache.json");
-    this.sourcesDir = join6(config.homeDir, "sources");
-    this.runtimesDir = join6(config.homeDir, "runtimes");
-  }
-  static launchSignature(launch) {
-    return JSON.stringify([launch.command, launch.args]);
-  }
-  readProbeCache() {
-    if (!existsSync6(this.probeCachePath))
-      return {};
-    try {
-      const parsed = JSON.parse(readFileSync5(this.probeCachePath, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    } catch {
-    }
-    return {};
-  }
-  saveProbeCache(id, launch, toolNames) {
-    const current = this.readProbeCache();
-    current[id] = {
-      signature: _ConnectorProvisioner.launchSignature(launch),
-      toolCount: toolNames.length,
-      toolNames: [...toolNames],
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    mkdirSync3(dirname7(this.probeCachePath), { recursive: true });
-    writeFileSync3(this.probeCachePath, `${JSON.stringify(current, null, 2)}
-`, "utf8");
-  }
-  removeProbeCache(id) {
-    const current = this.readProbeCache();
-    if (!(id in current))
-      return false;
-    delete current[id];
-    mkdirSync3(dirname7(this.probeCachePath), { recursive: true });
-    writeFileSync3(this.probeCachePath, `${JSON.stringify(current, null, 2)}
-`, "utf8");
-    return true;
-  }
-  getEdition() {
-    return this.config.edition;
-  }
-  getHomeDir() {
-    return this.config.homeDir;
-  }
-  readRegistry() {
-    if (!existsSync6(this.registryPath))
-      return {};
-    try {
-      const parsed = JSON.parse(readFileSync5(this.registryPath, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    } catch {
-    }
-    return {};
-  }
-  saveRecord(record) {
-    const current = this.readRegistry();
-    current[record.id] = record;
-    mkdirSync3(dirname7(this.registryPath), { recursive: true });
-    writeFileSync3(this.registryPath, `${JSON.stringify(current, null, 2)}
-`, "utf8");
-  }
-  removeRecord(id) {
-    const current = this.readRegistry();
-    if (!(id in current))
-      return false;
-    delete current[id];
-    mkdirSync3(dirname7(this.registryPath), { recursive: true });
-    writeFileSync3(this.registryPath, `${JSON.stringify(current, null, 2)}
-`, "utf8");
-    return true;
-  }
-  async inspectAdapter(id, preloadedHostServers) {
-    const spec = adapterById(id);
-    if (!spec)
-      throw new Error(`Unknown software adapter: ${id}`);
-    const app = await detectSoftwareExecutable(id, this.config.executablePaths?.[id]);
-    const registry = this.readRegistry();
-    const record = registry[id];
-    const provisioned = Boolean(record && existsSync6(record.command));
-    const codexPath = this.config.codexConfigPath;
-    let hostServers = null;
-    if (preloadedHostServers !== void 0) {
-      hostServers = preloadedHostServers;
-    } else if (codexPath) {
-      const readRes = readChatGptDesktopMcpServers(codexPath);
-      if (readRes.exists) {
-        hostServers = new Map(readRes.servers.map((s) => [s.name, s]));
-      }
-    }
-    const matched = hostServers ? matchHostServerForAdapter(id, hostServers) : void 0;
-    const hostConfigured = hostServers ? Boolean(matched) : provisioned;
-    const hostEnabled = hostServers ? Boolean(matched?.enabled) : provisioned;
-    const connected = hostServers ? Boolean(matched && matched.enabled && matched.commandValid) : provisioned;
-    const launch = matched && matched.transport === "stdio" && matched.command && matched.commandValid ? {
-      command: matched.command,
-      args: matched.args,
-      cwd: matched.cwd ?? process.cwd(),
-      env: matched.env
-    } : provisioned && record ? { command: record.command, args: record.args, cwd: record.cwd, env: record.env } : void 0;
-    const cachedProbe = launch ? this.readProbeCache()[id] : void 0;
-    const cacheValid = Boolean(launch && cachedProbe && cachedProbe.signature === _ConnectorProvisioner.launchSignature(launch));
-    const recordMatchesLaunch = Boolean(provisioned && record && (!matched || matched.command === record.command));
-    const toolNames = cacheValid && cachedProbe ? cachedProbe.toolNames : recordMatchesLaunch && record ? record.toolNames : [];
-    const toolCount = cacheValid && cachedProbe ? cachedProbe.toolCount : recordMatchesLaunch && record ? record.toolCount : 0;
-    const effectiveBridgePort = spec.bridgePort ?? (matched?.transport === "http" ? parseLoopbackHttpPort(matched.url) : void 0);
-    const bridgeReady = effectiveBridgePort ? await probeTcpPort(effectiveBridgePort) : null;
-    const bridgeDetail = effectiveBridgePort ? `127.0.0.1:${effectiveBridgePort} TCP ${bridgeReady ? "open" : "unreachable"}` : matched?.transport === "http" && matched.url ? matched.url : "not-required";
-    return {
-      id: spec.id,
-      title: spec.title,
-      titleZh: spec.titleZh,
-      subtitleEn: spec.subtitleEn,
-      subtitleZh: spec.subtitleZh,
-      category: spec.category,
-      integration: spec.integration,
-      runtime: spec.runtime,
-      sourceUrl: spec.sourceUrl,
-      prerequisitesEn: spec.prerequisitesEn,
-      prerequisitesZh: spec.prerequisitesZh,
-      capabilities: spec.capabilities,
-      iconFile: spec.iconFile,
-      platformSupported: !spec.platformWindowsOnly || process.platform === "win32",
-      appInstalled: app.installed,
-      appDetail: app.detail,
-      ...effectiveBridgePort ? { bridgePort: effectiveBridgePort } : {},
-      bridgeReady,
-      bridgeDetail,
-      provisioned,
-      connected,
-      hostConfigured,
-      hostEnabled,
-      ...matched ? { hostServerName: matched.name, hostTransport: matched.transport } : {},
-      toolCount,
-      toolNames,
-      ...launch ? { launch } : {}
-    };
-  }
-  async listEditionAdapters() {
-    const specs = adaptersForEdition(this.config.edition);
-    const codexPath = this.config.codexConfigPath;
-    let preloadedHostServers = null;
-    if (codexPath) {
-      const readRes = readChatGptDesktopMcpServers(codexPath);
-      if (readRes.exists) {
-        preloadedHostServers = new Map(readRes.servers.map((s) => [s.name, s]));
-      }
-    }
-    return Promise.all(specs.map((spec) => this.inspectAdapter(spec.id, preloadedHostServers)));
-  }
-  async setup(id, options = {}) {
-    const spec = adapterById(id);
-    if (!spec) {
-      return { ok: false, id, stage: "license", code: "unknown-software", detail: `Unknown software adapter: ${id}` };
-    }
-    if (spec.integration === "planned" || !spec.source || !spec.launch) {
-      return {
-        ok: false,
-        id,
-        stage: "source",
-        code: "adapter-planned",
-        detail: `${spec.title} integration is planned and will be enabled in a future release.`
-      };
-    }
-    options.onStage?.("license");
-    const activeKey = options.licenseKey ?? resolveActiveLicenseKey(this.config.homeDir);
-    const pubKey = this.config.publicKeyPem ?? resolvePublicKeyPem([this.config.homeDir]);
-    const auth = checkAdapterAuthorization(id, this.config.edition, activeKey, pubKey, {
-      allowDevBypass: this.config.allowDevBypass
-    });
-    if (!auth.valid) {
-      return {
-        ok: false,
-        id,
-        stage: "license",
-        code: auth.code,
-        detail: auth.message,
-        licenseError: auth.code
-      };
-    }
-    options.onStage?.("source");
-    const resolvedSource = await this.resolveSource(spec, options.signal);
-    if (!resolvedSource.ok) {
-      return { ok: false, id, stage: "source", code: "source-unavailable", detail: resolvedSource.detail };
-    }
-    options.onStage?.("runtime");
-    const runtime = await this.provisionRuntime(spec, resolvedSource.sourceDir, options.signal);
-    if (!runtime.ok) {
-      return { ok: false, id, stage: "runtime", code: runtime.code, detail: runtime.detail };
-    }
-    const detected = await detectSoftwareExecutable(id, this.config.executablePaths?.[id]);
-    const runtimeConfigPath = spec.requiresBridgeTokenConfig ? ensureAdsBridgeConfig(runtime.runtimeDir, this.config.homeDir) : void 0;
-    const envCtx = {
-      homeDir: this.config.homeDir,
-      sourceDir: resolvedSource.sourceDir,
-      ...detected.installed && isAbsolute2(detected.detail) ? { discoveredExecutable: detected.detail } : {},
-      ...runtimeConfigPath ? { runtimeConfigPath } : {}
-    };
-    const env = {
-      ...spec.buildEnv(envCtx),
-      ...resolvedSource.pythonPath ? { PYTHONPATH: resolvedSource.pythonPath } : {}
-    };
-    const extraArgs = spec.buildArgs ? spec.buildArgs(envCtx) : [];
-    const launch = {
-      command: runtime.command,
-      args: [...resolvedSource.launchArgs, ...extraArgs],
-      cwd: resolvedSource.sourceDir,
-      env
-    };
-    options.onStage?.("probe");
-    const probe = await probeMcpStdio(launch, {
-      timeoutMs: this.config.probeTimeoutMs,
-      signal: options.signal
-    });
-    if (!probe.ok) {
-      return {
-        ok: false,
-        id,
-        stage: "probe",
-        code: "probe-failed",
-        detail: probe.error ?? "MCP stdio handshake failed."
-      };
-    }
-    options.onStage?.("save");
-    const record = {
-      id,
-      command: launch.command,
-      args: launch.args,
-      cwd: launch.cwd,
-      env: launch.env,
-      sourceOrigin: resolvedSource.sourceOrigin,
-      sourceDir: resolvedSource.sourceDir,
-      runtimeDir: runtime.runtimeDir,
-      toolCount: probe.toolNames.length,
-      toolNames: probe.toolNames,
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    this.saveRecord(record);
-    return { ok: true, id, record, probe };
-  }
-  async resolveSource(spec, signal) {
-    const source = spec.source;
-    if (!source) {
-      return { ok: false, detail: `${spec.title} does not have an automated MCP source package yet.` };
-    }
-    const repoNames = [source.repo, ...source.localRepoAliases ?? []];
-    for (const root of this.config.hubRoots) {
-      const candidates = [
-        join6(root, ...source.repoSubpath.split("/")),
-        ...repoNames.map((repo) => join6(root, repo, ...source.repoSubpath.split("/")))
-      ];
-      for (const candidate of candidates) {
-        const checked = validateSourceDir(candidate, spec);
-        if (checked.checkOk) {
-          return {
-            ok: true,
-            sourceDir: candidate,
-            sourceOrigin: "local",
-            launchArgs: checked.launchArgs,
-            ...checked.pythonPath ? { pythonPath: checked.pythonPath } : {}
-          };
-        }
-      }
-    }
-    if (this.config.bundledMcpDir) {
-      const bundledSource = join6(this.config.bundledMcpDir, spec.source.bundledDir);
-      const checked = validateSourceDir(bundledSource, spec);
-      if (checked.checkOk) {
-        const writableCopy = join6(this.sourcesDir, "bundled", spec.id);
-        if (!existsSync6(writableCopy)) {
-          await mkdir2(dirname7(writableCopy), { recursive: true });
-          await cp(bundledSource, writableCopy, { recursive: true });
-        }
-        const copiedCheck = validateSourceDir(writableCopy, spec);
-        return {
-          ok: true,
-          sourceDir: writableCopy,
-          sourceOrigin: "bundled",
-          launchArgs: copiedCheck.launchArgs,
-          ...copiedCheck.pythonPath ? { pythonPath: copiedCheck.pythonPath } : {}
-        };
-      }
-    }
-    const cachedDir = join6(this.sourcesDir, spec.source.repo, ...spec.source.repoSubpath.split("/"));
-    const cachedCheck = validateSourceDir(cachedDir, spec);
-    if (cachedCheck.checkOk) {
-      return {
-        ok: true,
-        sourceDir: cachedDir,
-        sourceOrigin: "github",
-        launchArgs: cachedCheck.launchArgs,
-        ...cachedCheck.pythonPath ? { pythonPath: cachedCheck.pythonPath } : {}
-      };
-    }
-    const stagingDir = `${cachedDir}.staging`;
-    const archiveUrl = `${this.config.sourceArchiveBaseUrl.replace(/\/+$/gu, "")}/${spec.source.repo}/tar.gz/${this.config.sourceArchiveRef}`;
-    const deadline = AbortSignal.timeout(this.config.sourceDownloadTimeoutMs);
-    const downloadSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    try {
-      const response = await fetch(archiveUrl, { signal: downloadSignal });
-      if (!response.ok || !response.body) {
-        return { ok: false, detail: `Archive HTTP ${response.status} from ${archiveUrl}` };
-      }
-      await rm(stagingDir, { recursive: true, force: true });
-      await mkdir2(stagingDir, { recursive: true });
-      await extractTarGzStreamSubpath(response.body, spec.source.repoSubpath, stagingDir, {
-        maxCompressedBytes: 128 * 1024 * 1024,
-        maxExtractedBytes: 384 * 1024 * 1024,
-        signal: downloadSignal
-      });
-      const downloadedCheck = validateSourceDir(stagingDir, spec);
-      if (!downloadedCheck.checkOk) {
-        await rm(stagingDir, { recursive: true, force: true });
-        return { ok: false, detail: `Subpath ${spec.source.repoSubpath} not found in ${archiveUrl}.` };
-      }
-      await rm(cachedDir, { recursive: true, force: true });
-      await mkdir2(dirname7(cachedDir), { recursive: true });
-      await rename(stagingDir, cachedDir);
-      const finalCheck = validateSourceDir(cachedDir, spec);
-      return {
-        ok: true,
-        sourceDir: cachedDir,
-        sourceOrigin: "github",
-        launchArgs: finalCheck.launchArgs,
-        ...finalCheck.pythonPath ? { pythonPath: finalCheck.pythonPath } : {}
-      };
-    } catch (err) {
-      await rm(stagingDir, { recursive: true, force: true });
-      return { ok: false, detail: err instanceof Error ? err.message : String(err) };
-    }
-  }
-  async provisionRuntime(spec, sourceDir, signal) {
-    const runtimeDir = join6(this.runtimesDir, spec.id);
-    await mkdir2(runtimeDir, { recursive: true });
-    if (spec.runtime === "node") {
-      const launch = spec.launch;
-      if (!launch || launch.kind !== "node-script") {
-        return { ok: false, code: "invalid-recipe", detail: "Node runtime requires a node-script launch spec." };
-      }
-      const pkgDir = launch.packageDir ? join6(sourceDir, launch.packageDir) : sourceDir;
-      if (existsSync6(join6(pkgDir, "package.json")) && !existsSync6(join6(pkgDir, "node_modules"))) {
-        const installCmd = existsSync6(join6(pkgDir, "package-lock.json")) ? ["npm", "ci"] : ["npm", "install"];
-        const res = await runSubprocess(installCmd, pkgDir, this.config.installTimeoutMs, signal);
-        if (!res.ok)
-          return { ok: false, code: "dependency-failed", detail: res.diagnostic };
-      }
-      const entry = join6(sourceDir, ...launch.entryScript.split("/"));
-      if (!existsSync6(entry) && launch.buildCommand) {
-        const buildRes = await runSubprocess(launch.buildCommand, pkgDir, this.config.installTimeoutMs, signal);
-        if (!buildRes.ok)
-          return { ok: false, code: "build-failed", detail: buildRes.diagnostic };
-      }
-      if (!existsSync6(entry)) {
-        return { ok: false, code: "entry-missing", detail: `Node MCP entry script not found: ${entry}` };
-      }
-      return { ok: true, command: process.execPath, runtimeDir };
-    }
-    const toml = await readFile(join6(sourceDir, "pyproject.toml"), "utf8");
-    const pySources = await readAllPythonSources(sourceDir);
-    const deps = constrainFastMcpDependencies(parsePyprojectDependencies(toml), pySources);
-    const venvPython = runtimePythonPath(this.runtimesDir, spec.id);
-    let provisionedWithUv = false;
-    if (!existsSync6(venvPython)) {
-      const uvVenv = await runSubprocess([this.config.uvExecutable, "venv", runtimeDir], sourceDir, this.config.installTimeoutMs, signal);
-      if (uvVenv.ok)
-        provisionedWithUv = true;
-    } else {
-      const uvCheck = await runSubprocess([this.config.uvExecutable, "--version"], sourceDir, 5e3, signal);
-      provisionedWithUv = uvCheck.ok;
-    }
-    if (provisionedWithUv) {
-      if (deps.length > 0) {
-        const uvPip = await runSubprocess([this.config.uvExecutable, "pip", "install", "--python", venvPython, ...deps], sourceDir, this.config.installTimeoutMs, signal);
-        if (!uvPip.ok)
-          return { ok: false, code: "dependency-failed", detail: uvPip.diagnostic };
-      }
-      return { ok: true, command: venvPython, runtimeDir };
-    }
-    if (!existsSync6(venvPython)) {
-      let created = false;
-      const errors = [];
-      for (const candidate of this.config.pythonCandidates) {
-        const args = candidate === "py" ? ["py", "-3", "-m", "venv", runtimeDir] : [candidate, "-m", "venv", runtimeDir];
-        const res = await runSubprocess(args, sourceDir, this.config.installTimeoutMs, signal);
-        if (res.notFound)
-          continue;
-        if (res.ok) {
-          created = true;
-          break;
-        }
-        errors.push(`${candidate}: ${res.diagnostic}`);
-      }
-      if (!created) {
-        return {
-          ok: false,
-          code: errors.length === 0 ? "python-missing" : "venv-failed",
-          detail: errors.length === 0 ? `No Python 3 interpreter found (${this.config.pythonCandidates.join(", ")}).` : errors.join("\n")
-        };
-      }
-    }
-    if (deps.length > 0) {
-      const pipRes = await runSubprocess([venvPython, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", ...deps], sourceDir, this.config.installTimeoutMs, signal);
-      if (!pipRes.ok)
-        return { ok: false, code: "dependency-failed", detail: pipRes.diagnostic };
-    }
-    return { ok: true, command: venvPython, runtimeDir };
-  }
-};
 
 // packages/core/dist/hosts/workbuddy.js
 import { existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync6, writeFileSync as writeFileSync4 } from "node:fs";
@@ -3651,129 +3103,78 @@ function syncWorkBuddyDesktopConfig(servers, configPath = resolveWorkBuddyMcpJso
   return { configPath, updatedServers: servers.map((s) => s.name) };
 }
 
-// packages/core/dist/hosts/dsh.js
-import { existsSync as existsSync8, mkdirSync as mkdirSync5, readFileSync as readFileSync7, writeFileSync as writeFileSync5 } from "node:fs";
-import { homedir as homedir4 } from "node:os";
-import { dirname as dirname9, join as join8 } from "node:path";
-function resolveDshHomeDir() {
-  const fromEnv = process.env.DSH_HOME?.trim();
-  if (fromEnv)
-    return fromEnv;
-  return join8(homedir4(), ".dsh");
-}
-function resolveDshProfilePatchPath(profile = "desktop") {
-  return join8(resolveDshHomeDir(), "profiles", profile, "cordis.patch.yml");
-}
-function yamlQuote(value) {
-  return JSON.stringify(value);
-}
-function renderDshMcpClientPatchEntry(server) {
-  const lines = [
-    `    - id: engiaxis-mcp-${server.name}`,
-    `      name: '@deepseek-ai/dsh-mcp-client'`,
-    `      config:`,
-    `        serverName: ${yamlQuote(server.name)}`,
-    `        transport: stdio`,
-    `        command: ${yamlQuote(server.command)}`,
-    `        args:`
-  ];
-  for (const arg of server.args) {
-    lines.push(`          - ${yamlQuote(arg)}`);
-  }
-  if (server.cwd) {
-    lines.push(`        cwd: ${yamlQuote(server.cwd)}`);
-  }
-  const envEntries = Object.entries(server.env ?? {});
-  if (envEntries.length > 0) {
-    lines.push(`        env:`);
-    for (const [k, v] of envEntries) {
-      lines.push(`          ${k}: ${yamlQuote(v)}`);
-    }
-  }
-  return lines.join("\n");
-}
-var BEGIN_MARKER = "# >>> engiaxis-connector managed block >>>";
-var END_MARKER = "# <<< engiaxis-connector managed block <<<";
-function upsertDshCordisPatchYml(existingContent, servers) {
-  const escapedBegin = BEGIN_MARKER.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
-  const escapedEnd = END_MARKER.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
-  const blockPattern = new RegExp(`\\n?${escapedBegin}[\\s\\S]*?${escapedEnd}\\n?`, "g");
-  const cleaned = existingContent.replace(/\r\n/g, "\n").replace(blockPattern, "").trimEnd();
-  const renderedEntries = servers.map(renderDshMcpClientPatchEntry).join("\n\n");
-  const managedBlock = [
-    BEGIN_MARKER,
-    "- insert:",
-    renderedEntries,
-    END_MARKER
-  ].join("\n");
-  return cleaned ? `${cleaned}
-
-${managedBlock}
-` : `${managedBlock}
-`;
-}
-function syncDshProfileConfig(servers, profile = "desktop", patchPath = resolveDshProfilePatchPath(profile)) {
-  const existing = existsSync8(patchPath) ? readFileSync7(patchPath, "utf8") : "";
-  const next = upsertDshCordisPatchYml(existing, servers);
-  mkdirSync5(dirname9(patchPath), { recursive: true });
-  writeFileSync5(patchPath, next, "utf8");
-  return { configPath: patchPath, updatedServers: servers.map((s) => s.name) };
-}
-
 // packages/core/dist/hosts/agent-hosts.js
-import { existsSync as existsSync9, mkdirSync as mkdirSync6, readFileSync as readFileSync8, writeFileSync as writeFileSync6 } from "node:fs";
-import { homedir as homedir5 } from "node:os";
-import { dirname as dirname10, isAbsolute as isAbsolute3, join as join9 } from "node:path";
 function platformUserConfigRoot(platform2 = process.platform) {
   if (platform2 === "win32") {
-    return process.env.APPDATA?.trim() || join9(homedir5(), "AppData", "Roaming");
+    return process.env.APPDATA?.trim() || join8(homedir4(), "AppData", "Roaming");
   }
   if (platform2 === "darwin") {
-    return join9(homedir5(), "Library", "Application Support");
+    return join8(homedir4(), "Library", "Application Support");
   }
-  return process.env.XDG_CONFIG_HOME?.trim() || join9(homedir5(), ".config");
+  return process.env.XDG_CONFIG_HOME?.trim() || join8(homedir4(), ".config");
+}
+function resolveAntigravityV2McpConfigPath() {
+  return join8(homedir4(), ".gemini", "config", "mcp_config.json");
+}
+function resolveAntigravityIdeMcpConfigPath() {
+  return join8(homedir4(), ".gemini", "antigravity", "mcp_config.json");
 }
 function resolveAntigravityMcpConfigPath() {
   const override = process.env.ANTIGRAVITY_MCP_CONFIG?.trim();
   if (override)
     return override;
-  return join9(homedir5(), ".gemini", "antigravity", "mcp_config.json");
+  const v2Path = resolveAntigravityV2McpConfigPath();
+  if (existsSync8(v2Path) || existsSync8(dirname9(v2Path)))
+    return v2Path;
+  return resolveAntigravityIdeMcpConfigPath();
+}
+function resolveAntigravityMirrorMcpConfigPaths(explicitConfigPath) {
+  if (explicitConfigPath)
+    return [explicitConfigPath];
+  const override = process.env.ANTIGRAVITY_MCP_CONFIG?.trim();
+  if (override)
+    return [override];
+  const primary = resolveAntigravityMcpConfigPath();
+  const v2Path = resolveAntigravityV2McpConfigPath();
+  const idePath = resolveAntigravityIdeMcpConfigPath();
+  const secondary = primary === v2Path ? idePath : v2Path;
+  return existsSync8(dirname9(secondary)) ? [primary, secondary] : [primary];
 }
 function resolveCursorMcpJsonPath() {
   const override = process.env.CURSOR_MCP_CONFIG?.trim();
   if (override)
     return override;
-  return join9(homedir5(), ".cursor", "mcp.json");
+  return join8(homedir4(), ".cursor", "mcp.json");
 }
 function resolveVsCodeMcpJsonPath() {
   const override = process.env.VSCODE_MCP_CONFIG?.trim();
   if (override)
     return override;
-  return join9(platformUserConfigRoot(), "Code", "User", "mcp.json");
+  return join8(platformUserConfigRoot(), "Code", "User", "mcp.json");
 }
 function resolveClaudeDesktopConfigPath() {
   const override = process.env.CLAUDE_DESKTOP_CONFIG?.trim();
   if (override)
     return override;
-  return join9(platformUserConfigRoot(), "Claude", "claude_desktop_config.json");
+  return join8(platformUserConfigRoot(), "Claude", "claude_desktop_config.json");
 }
 function resolveClaudeCodeConfigPath() {
   const override = process.env.CLAUDE_CODE_CONFIG?.trim();
   if (override)
     return override;
-  return join9(homedir5(), ".claude.json");
+  return join8(homedir4(), ".claude.json");
 }
 function resolveWindsurfMcpConfigPath() {
   const override = process.env.WINDSURF_MCP_CONFIG?.trim();
   if (override)
     return override;
-  return join9(homedir5(), ".codeium", "windsurf", "mcp_config.json");
+  return join8(homedir4(), ".codeium", "windsurf", "mcp_config.json");
 }
 function resolveTraeMcpJsonPath() {
   const override = process.env.TRAE_MCP_CONFIG?.trim();
   if (override)
     return override;
-  return join9(platformUserConfigRoot(), "Trae", "User", "mcp.json");
+  return join8(platformUserConfigRoot(), "Trae", "User", "mcp.json");
 }
 var ALL_AGENT_HOSTS = [
   "chatgpt",
@@ -3796,7 +3197,7 @@ var AGENT_HOST_SPECS = {
     format: "toml",
     shortPathHint: "~/.codex/config.toml",
     resolveConfigPath: (opts) => opts?.codexConfigPath ?? resolveChatGptConfigTomlPath(),
-    resolveDetectDirs: (opts) => [dirname10(opts?.codexConfigPath ?? resolveChatGptConfigTomlPath())]
+    resolveDetectDirs: (opts) => [dirname9(opts?.codexConfigPath ?? resolveChatGptConfigTomlPath())]
   },
   workbuddy: {
     id: "workbuddy",
@@ -3810,9 +3211,9 @@ var AGENT_HOST_SPECS = {
     shortPathHint: "~/.workbuddy/mcp.json",
     resolveConfigPath: () => resolveWorkBuddyMcpJsonPath(),
     resolveDetectDirs: () => [
-      dirname10(resolveWorkBuddyMcpJsonPath()),
-      join9(homedir5(), ".workbuddy"),
-      join9(homedir5(), ".workbuddy-ai")
+      dirname9(resolveWorkBuddyMcpJsonPath()),
+      join8(homedir4(), ".workbuddy"),
+      join8(homedir4(), ".workbuddy-ai")
     ]
   },
   antigravity: {
@@ -3824,9 +3225,13 @@ var AGENT_HOST_SPECS = {
     containerKey: "mcpServers",
     includeTypeField: false,
     httpUrlField: "serverUrl",
-    shortPathHint: "~/.gemini/antigravity/mcp_config.json",
+    shortPathHint: "~/.gemini/config/mcp_config.json",
     resolveConfigPath: () => resolveAntigravityMcpConfigPath(),
-    resolveDetectDirs: () => [dirname10(resolveAntigravityMcpConfigPath())]
+    resolveDetectDirs: () => [
+      dirname9(resolveAntigravityMcpConfigPath()),
+      dirname9(resolveAntigravityV2McpConfigPath()),
+      dirname9(resolveAntigravityIdeMcpConfigPath())
+    ]
   },
   cursor: {
     id: "cursor",
@@ -3839,7 +3244,7 @@ var AGENT_HOST_SPECS = {
     httpUrlField: "url",
     shortPathHint: "~/.cursor/mcp.json",
     resolveConfigPath: () => resolveCursorMcpJsonPath(),
-    resolveDetectDirs: () => [dirname10(resolveCursorMcpJsonPath())]
+    resolveDetectDirs: () => [dirname9(resolveCursorMcpJsonPath())]
   },
   vscode: {
     id: "vscode",
@@ -3852,7 +3257,7 @@ var AGENT_HOST_SPECS = {
     httpUrlField: "url",
     shortPathHint: "Code/User/mcp.json",
     resolveConfigPath: () => resolveVsCodeMcpJsonPath(),
-    resolveDetectDirs: () => [dirname10(resolveVsCodeMcpJsonPath())]
+    resolveDetectDirs: () => [dirname9(resolveVsCodeMcpJsonPath())]
   },
   "claude-desktop": {
     id: "claude-desktop",
@@ -3865,7 +3270,7 @@ var AGENT_HOST_SPECS = {
     httpUrlField: "unsupported",
     shortPathHint: "Claude/claude_desktop_config.json",
     resolveConfigPath: () => resolveClaudeDesktopConfigPath(),
-    resolveDetectDirs: () => [dirname10(resolveClaudeDesktopConfigPath())]
+    resolveDetectDirs: () => [dirname9(resolveClaudeDesktopConfigPath())]
   },
   "claude-code": {
     id: "claude-code",
@@ -3878,7 +3283,7 @@ var AGENT_HOST_SPECS = {
     httpUrlField: "url",
     shortPathHint: "~/.claude.json",
     resolveConfigPath: () => resolveClaudeCodeConfigPath(),
-    resolveDetectDirs: () => [join9(homedir5(), ".claude")]
+    resolveDetectDirs: () => [join8(homedir4(), ".claude")]
   },
   dsh: {
     id: "dsh",
@@ -3901,7 +3306,7 @@ var AGENT_HOST_SPECS = {
     httpUrlField: "serverUrl",
     shortPathHint: "~/.codeium/windsurf/mcp_config.json",
     resolveConfigPath: () => resolveWindsurfMcpConfigPath(),
-    resolveDetectDirs: () => [dirname10(resolveWindsurfMcpConfigPath())]
+    resolveDetectDirs: () => [dirname9(resolveWindsurfMcpConfigPath())]
   },
   trae: {
     id: "trae",
@@ -3914,7 +3319,7 @@ var AGENT_HOST_SPECS = {
     httpUrlField: "url",
     shortPathHint: "Trae/User/mcp.json",
     resolveConfigPath: () => resolveTraeMcpJsonPath(),
-    resolveDetectDirs: () => [dirname10(resolveTraeMcpJsonPath())]
+    resolveDetectDirs: () => [dirname9(resolveTraeMcpJsonPath())]
   }
 };
 function isAgentHostId(value) {
@@ -4044,7 +3449,7 @@ function syncAgentHost(hostId, servers, options = {}) {
     };
   }
   if (hostId === "workbuddy") {
-    const existing2 = existsSync9(configPath) ? readFileSync8(configPath, "utf8") : "";
+    const existing2 = existsSync8(configPath) ? readFileSync7(configPath, "utf8") : "";
     const hasHttp = servers.some((s) => s.transport === "http" || !s.command && Boolean(s.url));
     if (!hasHttp) {
       const res = syncWorkBuddyDesktopConfig(toStdioServers(servers), configPath);
@@ -4061,8 +3466,8 @@ function syncAgentHost(hostId, servers, options = {}) {
       httpUrlField: "url",
       configPathForError: configPath
     });
-    mkdirSync6(dirname10(configPath), { recursive: true });
-    writeFileSync6(configPath, merged2.content, "utf8");
+    mkdirSync5(dirname9(configPath), { recursive: true });
+    writeFileSync5(configPath, merged2.content, "utf8");
     return {
       host: hostId,
       configPath,
@@ -4071,15 +3476,33 @@ function syncAgentHost(hostId, servers, options = {}) {
       containerKey: merged2.containerKey
     };
   }
-  const existing = existsSync9(configPath) ? readFileSync8(configPath, "utf8") : "";
+  const existing = existsSync8(configPath) ? readFileSync7(configPath, "utf8") : "";
   const merged = upsertJsonMcpConfig(existing, servers, {
     containerKey: spec.containerKey ?? "mcpServers",
     includeTypeField: spec.includeTypeField,
     httpUrlField: spec.httpUrlField,
     configPathForError: configPath
   });
-  mkdirSync6(dirname10(configPath), { recursive: true });
-  writeFileSync6(configPath, merged.content, "utf8");
+  mkdirSync5(dirname9(configPath), { recursive: true });
+  writeFileSync5(configPath, merged.content, "utf8");
+  if (hostId === "antigravity" && !options.configPath && !process.env.ANTIGRAVITY_MCP_CONFIG?.trim()) {
+    for (const mirrorPath of resolveAntigravityMirrorMcpConfigPaths()) {
+      if (mirrorPath === configPath)
+        continue;
+      try {
+        const mirrorExisting = existsSync8(mirrorPath) ? readFileSync7(mirrorPath, "utf8") : "";
+        const mirrorMerged = upsertJsonMcpConfig(mirrorExisting, servers, {
+          containerKey: "mcpServers",
+          includeTypeField: false,
+          httpUrlField: "serverUrl",
+          configPathForError: mirrorPath
+        });
+        mkdirSync5(dirname9(mirrorPath), { recursive: true });
+        writeFileSync5(mirrorPath, mirrorMerged.content, "utf8");
+      } catch {
+      }
+    }
+  }
   return {
     host: hostId,
     configPath,
@@ -4088,20 +3511,134 @@ function syncAgentHost(hostId, servers, options = {}) {
     containerKey: merged.containerKey
   };
 }
+function isCommandAvailable(command) {
+  if (!command || !command.trim())
+    return false;
+  const trimmed = command.trim();
+  const looksLikePath = isAbsolute2(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.includes("/") || trimmed.includes("\\");
+  return looksLikePath ? existsSync8(trimmed) : true;
+}
+function readAntigravityMcpServers(configPath = resolveAntigravityMcpConfigPath()) {
+  if (!existsSync8(configPath)) {
+    return { exists: false, configPath, servers: [] };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync7(configPath, "utf8"));
+    if (!isPlainRecord(parsed) || !isPlainRecord(parsed.mcpServers)) {
+      return { exists: true, configPath, servers: [] };
+    }
+    const servers = [];
+    for (const [name, rawEntry] of Object.entries(parsed.mcpServers)) {
+      if (!isPlainRecord(rawEntry))
+        continue;
+      const enabled = rawEntry.disabled !== true;
+      const command = typeof rawEntry.command === "string" ? rawEntry.command : void 0;
+      const url = typeof rawEntry.serverUrl === "string" ? rawEntry.serverUrl : typeof rawEntry.url === "string" ? rawEntry.url : void 0;
+      const args = Array.isArray(rawEntry.args) ? rawEntry.args.filter((x) => typeof x === "string") : [];
+      const cwd = typeof rawEntry.cwd === "string" ? rawEntry.cwd : void 0;
+      const env = {};
+      if (isPlainRecord(rawEntry.env)) {
+        for (const [k, v] of Object.entries(rawEntry.env)) {
+          if (typeof v === "string")
+            env[k] = v;
+        }
+      }
+      const isHttp = Boolean(url && !command);
+      servers.push({
+        name,
+        enabled,
+        transport: isHttp ? "http" : "stdio",
+        ...command ? { command } : {},
+        args,
+        ...cwd ? { cwd } : {},
+        ...url ? { url } : {},
+        env,
+        commandValid: isHttp ? Boolean(url) : isCommandAvailable(command)
+      });
+    }
+    return { exists: true, configPath, servers };
+  } catch {
+    return { exists: true, configPath, servers: [] };
+  }
+}
+function toggleAntigravityMcpServer(serverName, enabled, explicitConfigPath) {
+  const targets = resolveAntigravityMirrorMcpConfigPaths(explicitConfigPath);
+  const primary = targets[0] ?? resolveAntigravityMcpConfigPath();
+  let updatedAny = false;
+  for (const target of targets) {
+    if (!existsSync8(target))
+      continue;
+    try {
+      const parsed = JSON.parse(readFileSync7(target, "utf8"));
+      if (!isPlainRecord(parsed) || !isPlainRecord(parsed.mcpServers))
+        continue;
+      const entry = parsed.mcpServers[serverName];
+      if (!isPlainRecord(entry))
+        continue;
+      const nextEntry = { ...entry };
+      if (enabled)
+        delete nextEntry.disabled;
+      else
+        nextEntry.disabled = true;
+      const nextRoot = {
+        ...parsed,
+        mcpServers: {
+          ...parsed.mcpServers,
+          [serverName]: nextEntry
+        }
+      };
+      writeFileSync5(target, `${JSON.stringify(nextRoot, null, 2)}
+`, "utf8");
+      updatedAny = true;
+    } catch {
+    }
+  }
+  return { updated: updatedAny, configPath: primary };
+}
+function removeAntigravityMcpServers(serverNames, explicitConfigPath) {
+  const targets = resolveAntigravityMirrorMcpConfigPaths(explicitConfigPath);
+  const primary = targets[0] ?? resolveAntigravityMcpConfigPath();
+  const removed = /* @__PURE__ */ new Set();
+  for (const target of targets) {
+    if (!existsSync8(target))
+      continue;
+    try {
+      const parsed = JSON.parse(readFileSync7(target, "utf8"));
+      if (!isPlainRecord(parsed) || !isPlainRecord(parsed.mcpServers))
+        continue;
+      const nextMap = { ...parsed.mcpServers };
+      let changed = false;
+      for (const name of serverNames) {
+        if (name in nextMap) {
+          delete nextMap[name];
+          removed.add(name);
+          changed = true;
+        }
+      }
+      if (changed) {
+        const nextRoot = { ...parsed, mcpServers: nextMap };
+        writeFileSync5(target, `${JSON.stringify(nextRoot, null, 2)}
+`, "utf8");
+      }
+    } catch {
+    }
+  }
+  return { removed: [...removed], configPath: primary };
+}
 function syncCustomMcpJsonFile(configPath, servers, containerKey = "auto") {
   const trimmedPath = configPath.trim();
-  if (!trimmedPath || !isAbsolute3(trimmedPath)) {
+  if (!trimmedPath || !isAbsolute2(trimmedPath)) {
     throw new Error("Custom MCP config path must be an absolute path to a JSON file.");
   }
-  const existing = existsSync9(trimmedPath) ? readFileSync8(trimmedPath, "utf8") : "";
+  const existing = existsSync8(trimmedPath) ? readFileSync7(trimmedPath, "utf8") : "";
   const merged = upsertJsonMcpConfig(existing, servers, {
     containerKey,
     includeTypeField: containerKey === "servers",
     httpUrlField: "url",
     configPathForError: trimmedPath
   });
-  mkdirSync6(dirname10(trimmedPath), { recursive: true });
-  writeFileSync6(trimmedPath, merged.content, "utf8");
+  mkdirSync5(dirname9(trimmedPath), { recursive: true });
+  writeFileSync5(trimmedPath, merged.content, "utf8");
   return {
     host: "custom",
     configPath: trimmedPath,
@@ -4111,7 +3648,7 @@ function syncCustomMcpJsonFile(configPath, servers, containerKey = "auto") {
   };
 }
 function readSyncedServerIdsFromHost(spec, configPath, allowedAdapters) {
-  if (!existsSync9(configPath))
+  if (!existsSync8(configPath))
     return [];
   const aliasToCanonical = /* @__PURE__ */ new Map();
   for (const id of allowedAdapters) {
@@ -4121,7 +3658,7 @@ function readSyncedServerIdsFromHost(spec, configPath, allowedAdapters) {
   }
   const matched = /* @__PURE__ */ new Set();
   try {
-    const raw = readFileSync8(configPath, "utf8");
+    const raw = readFileSync7(configPath, "utf8");
     if (spec.format === "toml") {
       for (const srv of parseCodexConfigTomlMcpServers(raw)) {
         if (!srv.enabled)
@@ -4165,8 +3702,8 @@ function detectAgentHosts(allowedAdapters, options = {}) {
   return ALL_AGENT_HOSTS.map((id) => {
     const spec = AGENT_HOST_SPECS[id];
     const configPath = spec.resolveConfigPath(options);
-    const configExists = existsSync9(configPath);
-    const detected = configExists || spec.resolveDetectDirs(options).some((dir) => existsSync9(dir));
+    const configExists = existsSync8(configPath);
+    const detected = configExists || spec.resolveDetectDirs(options).some((dir) => existsSync8(dir));
     const syncedServers = configExists ? readSyncedServerIdsFromHost(spec, configPath, allowedAdapters) : [];
     return {
       id: spec.id,
@@ -4184,6 +3721,644 @@ function detectAgentHosts(allowedAdapters, options = {}) {
     };
   });
 }
+
+// packages/core/dist/provisioner.js
+function defaultConnectorHomeDir() {
+  const fromEnv = process.env.ENGIAXIS_CONNECTOR_HOME?.trim();
+  if (fromEnv)
+    return fromEnv;
+  return join9(homedir5(), ".engiaxis-connector");
+}
+function createDefaultConfig(overrides = {}) {
+  const homeDir = overrides.homeDir ?? defaultConnectorHomeDir();
+  const defaultHubRoots = [];
+  if (process.env.ENGIAXIS_HUB_ROOTS) {
+    defaultHubRoots.push(...process.env.ENGIAXIS_HUB_ROOTS.split(";").map((s) => s.trim()).filter(Boolean));
+  }
+  return {
+    edition: overrides.edition ?? "suite",
+    homeDir,
+    bundledMcpDir: overrides.bundledMcpDir,
+    hubRoots: overrides.hubRoots ?? defaultHubRoots,
+    sourceArchiveBaseUrl: overrides.sourceArchiveBaseUrl ?? "https://codeload.github.com/Cai-aa",
+    sourceArchiveRef: overrides.sourceArchiveRef ?? "refs/heads/main",
+    sourceDownloadTimeoutMs: overrides.sourceDownloadTimeoutMs ?? 25e3,
+    installTimeoutMs: overrides.installTimeoutMs ?? 3e5,
+    probeTimeoutMs: overrides.probeTimeoutMs ?? 3e4,
+    uvExecutable: overrides.uvExecutable ?? "uv",
+    pythonCandidates: overrides.pythonCandidates ?? ["python", "py", "python3"],
+    executablePaths: overrides.executablePaths,
+    publicKeyPem: overrides.publicKeyPem,
+    activationApiUrl: overrides.activationApiUrl,
+    allowDevBypass: overrides.allowDevBypass ?? false,
+    primaryHost: overrides.primaryHost ?? (process.env.ENGIAXIS_PRIMARY_HOST === "antigravity" ? "antigravity" : "chatgpt"),
+    codexConfigPath: overrides.codexConfigPath !== void 0 ? overrides.codexConfigPath : overrides.homeDir === void 0 ? resolveChatGptConfigTomlPath() : null,
+    antigravityConfigPath: overrides.antigravityConfigPath !== void 0 ? overrides.antigravityConfigPath : overrides.homeDir === void 0 ? resolveAntigravityMcpConfigPath() : null
+  };
+}
+function runtimePythonPath(runtimesDir, id, platform2 = process.platform) {
+  return platform2 === "win32" ? join9(runtimesDir, id, "Scripts", "python.exe") : join9(runtimesDir, id, "bin", "python");
+}
+async function readAllPythonSources(dir) {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const out = [];
+  for (const entry of entries) {
+    if (entry.name === ".venv" || entry.name === "__pycache__" || entry.name === ".git" || entry.name === "node_modules")
+      continue;
+    const full = join9(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...await readAllPythonSources(full));
+    } else if (entry.name.endsWith(".py")) {
+      out.push(await readFile(full, "utf8"));
+    }
+  }
+  return out;
+}
+function runSubprocess(argv, cwd, timeoutMs, signal) {
+  return new Promise((resolve2) => {
+    const [cmd, ...args] = argv;
+    if (!cmd) {
+      resolve2({ ok: false, notFound: true, diagnostic: "Empty command." });
+      return;
+    }
+    const child = spawn2(cmd, args, {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: process.platform === "win32" && (cmd === "npm" || cmd === "npx")
+    });
+    let stdout = "";
+    let stderr = "";
+    const maxBytes = 64 * 1024;
+    child.stdout?.on("data", (c) => {
+      if (stdout.length < maxBytes)
+        stdout += c.toString("utf8").slice(0, maxBytes - stdout.length);
+    });
+    child.stderr?.on("data", (c) => {
+      if (stderr.length < maxBytes)
+        stderr += c.toString("utf8").slice(0, maxBytes - stderr.length);
+    });
+    let settled = false;
+    const finish = (res) => {
+      if (settled)
+        return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve2(res);
+    };
+    const onAbort = () => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+      finish({ ok: false, notFound: false, diagnostic: "Operation cancelled." });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+      finish({ ok: false, notFound: false, diagnostic: `Command timed out after ${timeoutMs}ms: ${argv.join(" ")}` });
+    }, timeoutMs);
+    timer.unref();
+    child.once("error", (err) => {
+      const code = Reflect.get(Object(err), "code");
+      finish({
+        ok: false,
+        notFound: code === "ENOENT",
+        diagnostic: err instanceof Error ? err.message : String(err)
+      });
+    });
+    child.once("close", (code) => {
+      const output = stderr.trim() || stdout.trim();
+      finish({
+        ok: code === 0,
+        notFound: false,
+        diagnostic: output || (code === 0 ? "" : `Command exited with code ${String(code)}`)
+      });
+    });
+  });
+}
+function validateSourceDir(dir, spec) {
+  const launch = spec.launch;
+  if (!launch)
+    return { checkOk: false, launchArgs: [] };
+  if (launch.kind === "python-module") {
+    const hasPyproject = existsSync9(join9(dir, "pyproject.toml"));
+    const hasModuleEntry = existsSync9(join9(dir, ...launch.checkFile.split("/")));
+    if (hasPyproject && hasModuleEntry) {
+      return {
+        checkOk: true,
+        launchArgs: ["-m", launch.module],
+        pythonPath: join9(dir, launch.pythonPathSubdir)
+      };
+    }
+    if (hasPyproject && existsSync9(join9(dir, "server.py"))) {
+      return {
+        checkOk: true,
+        launchArgs: [join9(dir, "server.py")],
+        pythonPath: dir
+      };
+    }
+    return {
+      checkOk: false,
+      launchArgs: ["-m", launch.module],
+      pythonPath: join9(dir, launch.pythonPathSubdir)
+    };
+  }
+  if (launch.kind === "python-script") {
+    if (!existsSync9(join9(dir, "pyproject.toml")))
+      return { checkOk: false, launchArgs: [] };
+    for (const script of launch.scripts) {
+      if (existsSync9(join9(dir, script))) {
+        return { checkOk: true, launchArgs: [join9(dir, script)], pythonPath: dir };
+      }
+    }
+    return { checkOk: false, launchArgs: [] };
+  }
+  const entry = join9(dir, ...launch.entryScript.split("/"));
+  const pkgJson = launch.packageDir ? join9(dir, launch.packageDir, "package.json") : join9(dir, "package.json");
+  const ok = existsSync9(entry) || launch.buildCommand !== void 0 && existsSync9(pkgJson);
+  return { checkOk: ok, launchArgs: [entry] };
+}
+function ensureAdsBridgeConfig(runtimeDir, homeDir) {
+  const configPath = join9(runtimeDir, "bridge_config.json");
+  mkdirSync6(runtimeDir, { recursive: true });
+  if (existsSync9(configPath))
+    return configPath;
+  const token = randomBytes(32).toString("hex");
+  const payload = {
+    host: "127.0.0.1",
+    port: 48326,
+    token,
+    workspace_root: join9(homeDir, "workspaces", "ads"),
+    timeout: 60,
+    max_message_bytes: 16777216
+  };
+  mkdirSync6(payload.workspace_root, { recursive: true });
+  writeFileSync6(configPath, `${JSON.stringify(payload, null, 2)}
+`, "utf8");
+  return configPath;
+}
+function matchHostServerForAdapter(id, servers) {
+  const candidates = resolveAdapterHostServerNames(id).map((name) => servers.get(name)).filter((item) => item !== void 0);
+  if (candidates.length === 0)
+    return void 0;
+  return candidates.find((c) => c.enabled && c.commandValid) ?? candidates.find((c) => c.enabled) ?? candidates.find((c) => c.commandValid) ?? candidates[0];
+}
+function parseLoopbackHttpPort(rawUrl) {
+  if (!rawUrl)
+    return void 0;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+      return void 0;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]")
+      return void 0;
+    const port = Number.parseInt(parsed.port, 10);
+    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : void 0;
+  } catch {
+    return void 0;
+  }
+}
+var ConnectorProvisioner = class _ConnectorProvisioner {
+  config;
+  registryPath;
+  probeCachePath;
+  sourcesDir;
+  runtimesDir;
+  constructor(config) {
+    this.config = config;
+    this.registryPath = join9(config.homeDir, "provisioned.json");
+    this.probeCachePath = join9(config.homeDir, "host-probe-cache.json");
+    this.sourcesDir = join9(config.homeDir, "sources");
+    this.runtimesDir = join9(config.homeDir, "runtimes");
+  }
+  static launchSignature(launch) {
+    return JSON.stringify([launch.command, launch.args]);
+  }
+  readProbeCache() {
+    if (!existsSync9(this.probeCachePath))
+      return {};
+    try {
+      const parsed = JSON.parse(readFileSync8(this.probeCachePath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+    }
+    return {};
+  }
+  saveProbeCache(id, launch, toolNames) {
+    const current = this.readProbeCache();
+    current[id] = {
+      signature: _ConnectorProvisioner.launchSignature(launch),
+      toolCount: toolNames.length,
+      toolNames: [...toolNames],
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    mkdirSync6(dirname10(this.probeCachePath), { recursive: true });
+    writeFileSync6(this.probeCachePath, `${JSON.stringify(current, null, 2)}
+`, "utf8");
+  }
+  removeProbeCache(id) {
+    const current = this.readProbeCache();
+    if (!(id in current))
+      return false;
+    delete current[id];
+    mkdirSync6(dirname10(this.probeCachePath), { recursive: true });
+    writeFileSync6(this.probeCachePath, `${JSON.stringify(current, null, 2)}
+`, "utf8");
+    return true;
+  }
+  getEdition() {
+    return this.config.edition;
+  }
+  getHomeDir() {
+    return this.config.homeDir;
+  }
+  readRegistry() {
+    if (!existsSync9(this.registryPath))
+      return {};
+    try {
+      const parsed = JSON.parse(readFileSync8(this.registryPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+    }
+    return {};
+  }
+  saveRecord(record) {
+    const current = this.readRegistry();
+    current[record.id] = record;
+    mkdirSync6(dirname10(this.registryPath), { recursive: true });
+    writeFileSync6(this.registryPath, `${JSON.stringify(current, null, 2)}
+`, "utf8");
+  }
+  removeRecord(id) {
+    const current = this.readRegistry();
+    if (!(id in current))
+      return false;
+    delete current[id];
+    mkdirSync6(dirname10(this.registryPath), { recursive: true });
+    writeFileSync6(this.registryPath, `${JSON.stringify(current, null, 2)}
+`, "utf8");
+    return true;
+  }
+  async inspectAdapter(id, preloadedHostServers) {
+    const spec = adapterById(id);
+    if (!spec)
+      throw new Error(`Unknown software adapter: ${id}`);
+    const app = await detectSoftwareExecutable(id, this.config.executablePaths?.[id]);
+    const registry = this.readRegistry();
+    const record = registry[id];
+    const provisioned = Boolean(record && existsSync9(record.command));
+    let hostServers = null;
+    if (preloadedHostServers !== void 0) {
+      hostServers = preloadedHostServers;
+    } else if (this.config.primaryHost === "antigravity") {
+      const agPath = this.config.antigravityConfigPath;
+      if (agPath) {
+        const readRes = readAntigravityMcpServers(agPath);
+        if (readRes.exists) {
+          hostServers = new Map(readRes.servers.map((s) => [s.name, s]));
+        }
+      }
+    } else if (this.config.codexConfigPath) {
+      const readRes = readChatGptDesktopMcpServers(this.config.codexConfigPath);
+      if (readRes.exists) {
+        hostServers = new Map(readRes.servers.map((s) => [s.name, s]));
+      }
+    }
+    const matched = hostServers ? matchHostServerForAdapter(id, hostServers) : void 0;
+    const hostConfigured = hostServers ? Boolean(matched) : provisioned;
+    const hostEnabled = hostServers ? Boolean(matched?.enabled) : provisioned;
+    const connected = hostServers ? Boolean(matched && matched.enabled && matched.commandValid) : provisioned;
+    const launch = matched && matched.transport === "stdio" && matched.command && matched.commandValid ? {
+      command: matched.command,
+      args: matched.args,
+      cwd: matched.cwd ?? process.cwd(),
+      env: matched.env
+    } : provisioned && record ? { command: record.command, args: record.args, cwd: record.cwd, env: record.env } : void 0;
+    const cachedProbe = launch ? this.readProbeCache()[id] : void 0;
+    const cacheValid = Boolean(launch && cachedProbe && cachedProbe.signature === _ConnectorProvisioner.launchSignature(launch));
+    const recordMatchesLaunch = Boolean(provisioned && record && (!matched || matched.command === record.command));
+    const toolNames = cacheValid && cachedProbe ? cachedProbe.toolNames : recordMatchesLaunch && record ? record.toolNames : [];
+    const toolCount = cacheValid && cachedProbe ? cachedProbe.toolCount : recordMatchesLaunch && record ? record.toolCount : 0;
+    const effectiveBridgePort = spec.bridgePort ?? (matched?.transport === "http" ? parseLoopbackHttpPort(matched.url) : void 0);
+    const bridgeReady = effectiveBridgePort ? await probeTcpPort(effectiveBridgePort) : null;
+    const bridgeDetail = effectiveBridgePort ? `127.0.0.1:${effectiveBridgePort} TCP ${bridgeReady ? "open" : "unreachable"}` : matched?.transport === "http" && matched.url ? matched.url : "not-required";
+    return {
+      id: spec.id,
+      title: spec.title,
+      titleZh: spec.titleZh,
+      subtitleEn: spec.subtitleEn,
+      subtitleZh: spec.subtitleZh,
+      category: spec.category,
+      integration: spec.integration,
+      runtime: spec.runtime,
+      sourceUrl: spec.sourceUrl,
+      prerequisitesEn: spec.prerequisitesEn,
+      prerequisitesZh: spec.prerequisitesZh,
+      capabilities: spec.capabilities,
+      iconFile: spec.iconFile,
+      platformSupported: !spec.platformWindowsOnly || process.platform === "win32",
+      appInstalled: app.installed,
+      appDetail: app.detail,
+      ...effectiveBridgePort ? { bridgePort: effectiveBridgePort } : {},
+      bridgeReady,
+      bridgeDetail,
+      provisioned,
+      connected,
+      hostConfigured,
+      hostEnabled,
+      ...matched ? { hostServerName: matched.name, hostTransport: matched.transport } : {},
+      toolCount,
+      toolNames,
+      ...launch ? { launch } : {}
+    };
+  }
+  async listEditionAdapters() {
+    const specs = adaptersForEdition(this.config.edition);
+    let preloadedHostServers = null;
+    if (this.config.primaryHost === "antigravity") {
+      const agPath = this.config.antigravityConfigPath;
+      if (agPath) {
+        const readRes = readAntigravityMcpServers(agPath);
+        if (readRes.exists) {
+          preloadedHostServers = new Map(readRes.servers.map((s) => [s.name, s]));
+        }
+      }
+    } else if (this.config.codexConfigPath) {
+      const readRes = readChatGptDesktopMcpServers(this.config.codexConfigPath);
+      if (readRes.exists) {
+        preloadedHostServers = new Map(readRes.servers.map((s) => [s.name, s]));
+      }
+    }
+    return Promise.all(specs.map((spec) => this.inspectAdapter(spec.id, preloadedHostServers)));
+  }
+  async setup(id, options = {}) {
+    const spec = adapterById(id);
+    if (!spec) {
+      return { ok: false, id, stage: "license", code: "unknown-software", detail: `Unknown software adapter: ${id}` };
+    }
+    if (spec.integration === "planned" || !spec.source || !spec.launch) {
+      return {
+        ok: false,
+        id,
+        stage: "source",
+        code: "adapter-planned",
+        detail: `${spec.title} integration is planned and will be enabled in a future release.`
+      };
+    }
+    options.onStage?.("license");
+    const activeKey = options.licenseKey ?? resolveActiveLicenseKey(this.config.homeDir);
+    const pubKey = this.config.publicKeyPem ?? resolvePublicKeyPem([this.config.homeDir]);
+    const auth = checkAdapterAuthorization(id, this.config.edition, activeKey, pubKey, {
+      allowDevBypass: this.config.allowDevBypass
+    });
+    if (!auth.valid) {
+      return {
+        ok: false,
+        id,
+        stage: "license",
+        code: auth.code,
+        detail: auth.message,
+        licenseError: auth.code
+      };
+    }
+    options.onStage?.("source");
+    const resolvedSource = await this.resolveSource(spec, options.signal);
+    if (!resolvedSource.ok) {
+      return { ok: false, id, stage: "source", code: "source-unavailable", detail: resolvedSource.detail };
+    }
+    options.onStage?.("runtime");
+    const runtime = await this.provisionRuntime(spec, resolvedSource.sourceDir, options.signal);
+    if (!runtime.ok) {
+      return { ok: false, id, stage: "runtime", code: runtime.code, detail: runtime.detail };
+    }
+    const detected = await detectSoftwareExecutable(id, this.config.executablePaths?.[id]);
+    const runtimeConfigPath = spec.requiresBridgeTokenConfig ? ensureAdsBridgeConfig(runtime.runtimeDir, this.config.homeDir) : void 0;
+    const envCtx = {
+      homeDir: this.config.homeDir,
+      sourceDir: resolvedSource.sourceDir,
+      ...detected.installed && isAbsolute3(detected.detail) ? { discoveredExecutable: detected.detail } : {},
+      ...runtimeConfigPath ? { runtimeConfigPath } : {}
+    };
+    const env = {
+      ...spec.buildEnv(envCtx),
+      ...resolvedSource.pythonPath ? { PYTHONPATH: resolvedSource.pythonPath } : {}
+    };
+    const extraArgs = spec.buildArgs ? spec.buildArgs(envCtx) : [];
+    const launch = {
+      command: runtime.command,
+      args: [...resolvedSource.launchArgs, ...extraArgs],
+      cwd: resolvedSource.sourceDir,
+      env
+    };
+    options.onStage?.("probe");
+    const probe = await probeMcpStdio(launch, {
+      timeoutMs: this.config.probeTimeoutMs,
+      signal: options.signal
+    });
+    if (!probe.ok) {
+      return {
+        ok: false,
+        id,
+        stage: "probe",
+        code: "probe-failed",
+        detail: probe.error ?? "MCP stdio handshake failed."
+      };
+    }
+    options.onStage?.("save");
+    const record = {
+      id,
+      command: launch.command,
+      args: launch.args,
+      cwd: launch.cwd,
+      env: launch.env,
+      sourceOrigin: resolvedSource.sourceOrigin,
+      sourceDir: resolvedSource.sourceDir,
+      runtimeDir: runtime.runtimeDir,
+      toolCount: probe.toolNames.length,
+      toolNames: probe.toolNames,
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    this.saveRecord(record);
+    return { ok: true, id, record, probe };
+  }
+  async resolveSource(spec, signal) {
+    const source = spec.source;
+    if (!source) {
+      return { ok: false, detail: `${spec.title} does not have an automated MCP source package yet.` };
+    }
+    const repoNames = [source.repo, ...source.localRepoAliases ?? []];
+    for (const root of this.config.hubRoots) {
+      const candidates = [
+        join9(root, ...source.repoSubpath.split("/")),
+        ...repoNames.map((repo) => join9(root, repo, ...source.repoSubpath.split("/")))
+      ];
+      for (const candidate of candidates) {
+        const checked = validateSourceDir(candidate, spec);
+        if (checked.checkOk) {
+          return {
+            ok: true,
+            sourceDir: candidate,
+            sourceOrigin: "local",
+            launchArgs: checked.launchArgs,
+            ...checked.pythonPath ? { pythonPath: checked.pythonPath } : {}
+          };
+        }
+      }
+    }
+    if (this.config.bundledMcpDir) {
+      const bundledSource = join9(this.config.bundledMcpDir, spec.source.bundledDir);
+      const checked = validateSourceDir(bundledSource, spec);
+      if (checked.checkOk) {
+        const writableCopy = join9(this.sourcesDir, "bundled", spec.id);
+        if (!existsSync9(writableCopy)) {
+          await mkdir2(dirname10(writableCopy), { recursive: true });
+          await cp(bundledSource, writableCopy, { recursive: true });
+        }
+        const copiedCheck = validateSourceDir(writableCopy, spec);
+        return {
+          ok: true,
+          sourceDir: writableCopy,
+          sourceOrigin: "bundled",
+          launchArgs: copiedCheck.launchArgs,
+          ...copiedCheck.pythonPath ? { pythonPath: copiedCheck.pythonPath } : {}
+        };
+      }
+    }
+    const cachedDir = join9(this.sourcesDir, spec.source.repo, ...spec.source.repoSubpath.split("/"));
+    const cachedCheck = validateSourceDir(cachedDir, spec);
+    if (cachedCheck.checkOk) {
+      return {
+        ok: true,
+        sourceDir: cachedDir,
+        sourceOrigin: "github",
+        launchArgs: cachedCheck.launchArgs,
+        ...cachedCheck.pythonPath ? { pythonPath: cachedCheck.pythonPath } : {}
+      };
+    }
+    const stagingDir = `${cachedDir}.staging`;
+    const archiveUrl = `${this.config.sourceArchiveBaseUrl.replace(/\/+$/gu, "")}/${spec.source.repo}/tar.gz/${this.config.sourceArchiveRef}`;
+    const deadline = AbortSignal.timeout(this.config.sourceDownloadTimeoutMs);
+    const downloadSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    try {
+      const response = await fetch(archiveUrl, { signal: downloadSignal });
+      if (!response.ok || !response.body) {
+        return { ok: false, detail: `Archive HTTP ${response.status} from ${archiveUrl}` };
+      }
+      await rm(stagingDir, { recursive: true, force: true });
+      await mkdir2(stagingDir, { recursive: true });
+      await extractTarGzStreamSubpath(response.body, spec.source.repoSubpath, stagingDir, {
+        maxCompressedBytes: 128 * 1024 * 1024,
+        maxExtractedBytes: 384 * 1024 * 1024,
+        signal: downloadSignal
+      });
+      const downloadedCheck = validateSourceDir(stagingDir, spec);
+      if (!downloadedCheck.checkOk) {
+        await rm(stagingDir, { recursive: true, force: true });
+        return { ok: false, detail: `Subpath ${spec.source.repoSubpath} not found in ${archiveUrl}.` };
+      }
+      await rm(cachedDir, { recursive: true, force: true });
+      await mkdir2(dirname10(cachedDir), { recursive: true });
+      await rename(stagingDir, cachedDir);
+      const finalCheck = validateSourceDir(cachedDir, spec);
+      return {
+        ok: true,
+        sourceDir: cachedDir,
+        sourceOrigin: "github",
+        launchArgs: finalCheck.launchArgs,
+        ...finalCheck.pythonPath ? { pythonPath: finalCheck.pythonPath } : {}
+      };
+    } catch (err) {
+      await rm(stagingDir, { recursive: true, force: true });
+      return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  async provisionRuntime(spec, sourceDir, signal) {
+    const runtimeDir = join9(this.runtimesDir, spec.id);
+    await mkdir2(runtimeDir, { recursive: true });
+    if (spec.runtime === "node") {
+      const launch = spec.launch;
+      if (!launch || launch.kind !== "node-script") {
+        return { ok: false, code: "invalid-recipe", detail: "Node runtime requires a node-script launch spec." };
+      }
+      const pkgDir = launch.packageDir ? join9(sourceDir, launch.packageDir) : sourceDir;
+      if (existsSync9(join9(pkgDir, "package.json")) && !existsSync9(join9(pkgDir, "node_modules"))) {
+        const installCmd = existsSync9(join9(pkgDir, "package-lock.json")) ? ["npm", "ci"] : ["npm", "install"];
+        const res = await runSubprocess(installCmd, pkgDir, this.config.installTimeoutMs, signal);
+        if (!res.ok)
+          return { ok: false, code: "dependency-failed", detail: res.diagnostic };
+      }
+      const entry = join9(sourceDir, ...launch.entryScript.split("/"));
+      if (!existsSync9(entry) && launch.buildCommand) {
+        const buildRes = await runSubprocess(launch.buildCommand, pkgDir, this.config.installTimeoutMs, signal);
+        if (!buildRes.ok)
+          return { ok: false, code: "build-failed", detail: buildRes.diagnostic };
+      }
+      if (!existsSync9(entry)) {
+        return { ok: false, code: "entry-missing", detail: `Node MCP entry script not found: ${entry}` };
+      }
+      return { ok: true, command: process.execPath, runtimeDir };
+    }
+    const toml = await readFile(join9(sourceDir, "pyproject.toml"), "utf8");
+    const pySources = await readAllPythonSources(sourceDir);
+    const deps = constrainFastMcpDependencies(parsePyprojectDependencies(toml), pySources);
+    const venvPython = runtimePythonPath(this.runtimesDir, spec.id);
+    let provisionedWithUv = false;
+    if (!existsSync9(venvPython)) {
+      const uvVenv = await runSubprocess([this.config.uvExecutable, "venv", runtimeDir], sourceDir, this.config.installTimeoutMs, signal);
+      if (uvVenv.ok)
+        provisionedWithUv = true;
+    } else {
+      const uvCheck = await runSubprocess([this.config.uvExecutable, "--version"], sourceDir, 5e3, signal);
+      provisionedWithUv = uvCheck.ok;
+    }
+    if (provisionedWithUv) {
+      if (deps.length > 0) {
+        const uvPip = await runSubprocess([this.config.uvExecutable, "pip", "install", "--python", venvPython, ...deps], sourceDir, this.config.installTimeoutMs, signal);
+        if (!uvPip.ok)
+          return { ok: false, code: "dependency-failed", detail: uvPip.diagnostic };
+      }
+      return { ok: true, command: venvPython, runtimeDir };
+    }
+    if (!existsSync9(venvPython)) {
+      let created = false;
+      const errors = [];
+      for (const candidate of this.config.pythonCandidates) {
+        const args = candidate === "py" ? ["py", "-3", "-m", "venv", runtimeDir] : [candidate, "-m", "venv", runtimeDir];
+        const res = await runSubprocess(args, sourceDir, this.config.installTimeoutMs, signal);
+        if (res.notFound)
+          continue;
+        if (res.ok) {
+          created = true;
+          break;
+        }
+        errors.push(`${candidate}: ${res.diagnostic}`);
+      }
+      if (!created) {
+        return {
+          ok: false,
+          code: errors.length === 0 ? "python-missing" : "venv-failed",
+          detail: errors.length === 0 ? `No Python 3 interpreter found (${this.config.pythonCandidates.join(", ")}).` : errors.join("\n")
+        };
+      }
+    }
+    if (deps.length > 0) {
+      const pipRes = await runSubprocess([venvPython, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", ...deps], sourceDir, this.config.installTimeoutMs, signal);
+      if (!pipRes.ok)
+        return { ok: false, code: "dependency-failed", detail: pipRes.diagnostic };
+    }
+    return { ok: true, command: venvPython, runtimeDir };
+  }
+};
 
 // packages/mcp-server/src/mcp-server.ts
 import { existsSync as existsSync10 } from "node:fs";
@@ -4253,7 +4428,7 @@ function softwareIconsForEdition(edition) {
 }
 
 // packages/mcp-server/src/mcp-app-ui.ts
-var CONNECTOR_VERSION = "1.1.4";
+var CONNECTOR_VERSION = "1.1.5";
 var MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 function mcpAppUrisForEdition(edition) {
   return {
@@ -4396,38 +4571,41 @@ var SIDEBAR_TITLE_BY_EDITION = {
 function sidebarTitleForEdition(edition) {
   return SIDEBAR_TITLE_BY_EDITION[edition];
 }
-function renderMcpAppHtml(edition, surface) {
+function renderMcpAppHtml(edition, surface, options = {}) {
   const spec = EDITION_SPECS[edition];
   const title = sidebarTitleForEdition(edition);
   const accent = EDITION_ACCENT_PALETTE[edition];
+  const transport = options.transport ?? "mcp-app";
+  const primaryHost = options.primaryHost ?? (transport === "sidecar" ? "antigravity" : "chatgpt");
   const iconsJson = JSON.stringify(softwareIconsForEdition(edition));
   const caseCoversJson = JSON.stringify(caseCoversForEdition(edition));
   const initialCasesJson = JSON.stringify(projectCasesForLicense(edition, false));
   const cacheKey = `engiaxis-connector:state:${edition}:v${CONNECTOR_VERSION}`;
   const caseLayoutKey = `engiaxis-connector:case-layout:${edition}`;
+  const preloadTag = transport === "sidecar" ? '\n  <script src="/preload.js"></script>' : "";
   return `<!doctype html>
-<html lang="zh-CN" data-surface="${surface}" data-edition="${edition}">
+<html lang="zh-CN" data-surface="${surface}" data-edition="${edition}" data-transport="${transport}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${title}</title>
+  <title>${title}</title>${preloadTag}
   <style>
     :root {
       color-scheme: light dark;
-      --ea-bg: var(--color-background-primary, #ffffff);
-      --ea-sidebar-bg: var(--color-background-secondary, #f9f9fa);
-      --ea-surface: #f4f4f6;
-      --ea-input-bg: #ffffff;
+      --ea-bg: var(--background, var(--color-background-primary, #ffffff));
+      --ea-sidebar-bg: var(--card, var(--color-background-secondary, #f9f9fa));
+      --ea-surface: var(--card, #f4f4f6);
+      --ea-input-bg: var(--background, #ffffff);
       --ea-row-hover: rgba(13, 13, 13, 0.04);
       --ea-nav-active: rgba(13, 13, 13, 0.07);
       --ea-pill-active-bg: rgba(13, 13, 13, 0.08);
       --ea-act-hover: rgba(13, 13, 13, 0.08);
       --ea-icon-bg: #f3f4f6;
       --ea-icon-border: rgba(13, 13, 13, 0.08);
-      --ea-border: var(--color-border-primary, rgba(13, 13, 13, 0.09));
+      --ea-border: var(--border, var(--color-border-primary, rgba(13, 13, 13, 0.09)));
       --ea-border-strong: rgba(13, 13, 13, 0.18);
-      --ea-text: var(--color-text-primary, #0d0d0d);
-      --ea-muted: var(--color-text-secondary, #6b7280);
+      --ea-text: var(--foreground, var(--color-text-primary, #0d0d0d));
+      --ea-muted: var(--muted-foreground, var(--color-text-secondary, #6b7280));
       --ea-primary: #18181b;
       --ea-primary-fg: #ffffff;
       --ea-accent: ${accent.light};
@@ -4556,8 +4734,49 @@ function renderMcpAppHtml(edition, surface) {
       display: none;
     }
 
+    /* Compact top navigation tabs for narrow Antigravity Auxiliary Panes & mobile widths */
+    .mobile-nav {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 0 0 14px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--ea-border);
+      flex-wrap: wrap;
+    }
+    .mobile-nav-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 31px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--ea-border);
+      background: transparent;
+      color: var(--ea-muted);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .mobile-nav-btn:hover {
+      background: var(--ea-row-hover);
+      color: var(--ea-text);
+    }
+    .mobile-nav-btn.active {
+      background: var(--ea-nav-active);
+      border-color: var(--ea-border-strong);
+      color: var(--ea-text);
+      font-weight: 600;
+    }
+    html[data-surface="thread"] .mobile-nav {
+      display: flex;
+    }
+
     @media (max-width: 780px) {
       .sidebar { display: none; }
+      .mobile-nav { display: flex; }
     }
 
     .sb-head {
@@ -4759,6 +4978,7 @@ function renderMcpAppHtml(edition, surface) {
       overflow-y: auto;
     }
     .container {
+      width: 100%;
       max-width: 920px;
       margin: 0 auto;
       padding: 28px 36px 56px;
@@ -4772,7 +4992,7 @@ function renderMcpAppHtml(edition, surface) {
       padding: 14px 16px 20px;
     }
     @media (max-width: 780px) {
-      .container { padding: 20px 18px 36px; }
+      .container { padding: 18px 16px 32px; }
     }
 
     /* Page header matching EngiAxis */
@@ -5972,6 +6192,53 @@ function renderMcpAppHtml(edition, surface) {
     }
     .case-modal-wide { max-width: 680px !important; }
     .case-source-note { font-size: 11px; color: var(--ea-muted); }
+
+    /* Narrow Auxiliary Pane responsive overrides (placed last to override base widths) */
+    html, body, .workspace {
+      max-width: 100%;
+      overflow-x: hidden;
+    }
+    @media (max-width: 560px) {
+      .container {
+        width: 100%;
+        max-width: 100%;
+        padding: 14px 14px 28px;
+      }
+      .header-controls {
+        width: 100%;
+        min-width: 0;
+      }
+      .search-box {
+        flex: 1;
+        min-width: 0;
+      }
+      .search-input {
+        width: 100%;
+        min-width: 0;
+      }
+      .filter-bar {
+        gap: 8px;
+      }
+      .lic-banner {
+        padding: 12px;
+      }
+      .lic-banner-top {
+        gap: 6px;
+      }
+      .fp-chip {
+        max-width: 100%;
+        flex-wrap: wrap;
+        word-break: break-all;
+      }
+      .lic-form {
+        flex-wrap: wrap;
+      }
+      .lic-form .text-input {
+        flex: 1 1 180px;
+        width: 100%;
+        min-width: 0;
+      }
+    }
   </style>
 </head>
 <body>
@@ -6008,6 +6275,21 @@ function renderMcpAppHtml(edition, surface) {
     <!-- Main Right Pane -->
     <main class="main">
       <div class="container">
+        <!-- Compact Top Tabs (shown when left sidebar collapses in narrow Auxiliary Panes) -->
+        <nav class="mobile-nav" id="mobileNav" aria-label="Compact workspace navigation">
+          <button type="button" class="mobile-nav-btn active" id="mNavConnections" data-mobile-nav="connections">
+            <span id="mNavConnectionsLabel">\u8FDE\u63A5</span>
+          </button>
+          <button type="button" class="mobile-nav-btn" id="mNavCases" data-mobile-nav="cases">
+            <span id="mNavCasesLabel">\u6848\u4F8B\u7A7A\u95F4</span>
+            <span class="sb-nav-count" id="mCasesCount">0</span>
+          </button>
+          <button type="button" class="mobile-nav-btn" id="mNavSettings" data-mobile-nav="settings">
+            <span id="mNavSettingsLabel">\u6388\u6743\u4E0E\u8BBE\u7F6E</span>
+            <span class="sb-nav-dot" id="mLicenseDot"></span>
+          </button>
+        </nav>
+
         <!-- View 1: Connections -->
         <section class="view" id="viewConnections">
           <div class="page-header">
@@ -6200,6 +6482,11 @@ function renderMcpAppHtml(edition, surface) {
     (function () {
       const EDITION = ${JSON.stringify(edition)};
       const EDITION_SKU = ${JSON.stringify(spec.sku)};
+      const TRANSPORT = ${JSON.stringify(transport)};
+      const PRIMARY_HOST = ${JSON.stringify(primaryHost)};
+      const SIDECAR_TOKEN = (function () {
+        try { return new URLSearchParams(window.location.search).get('token') || ''; } catch { return ''; }
+      })();
       const CACHE_KEY = ${JSON.stringify(cacheKey)};
       const CASE_LAYOUT_KEY = ${JSON.stringify(caseLayoutKey)};
       const SOFTWARE_ICONS = ${iconsJson};
@@ -6538,6 +6825,12 @@ function renderMcpAppHtml(edition, surface) {
         document.getElementById('navConnectionsLabel').textContent = t('navConnections');
         document.getElementById('navCasesLabel').textContent = t('navCases');
         document.getElementById('navSettingsLabel').textContent = t('navSettings');
+        const mConn = document.getElementById('mNavConnectionsLabel');
+        const mCases = document.getElementById('mNavCasesLabel');
+        const mSettings = document.getElementById('mNavSettingsLabel');
+        if (mConn) mConn.textContent = t('navConnections');
+        if (mCases) mCases.textContent = t('navCases');
+        if (mSettings) mSettings.textContent = t('navSettings');
         document.getElementById('casesPageTitle').textContent = t('casesTitle');
         document.getElementById('casesPageSubtitle').textContent = t('casesSubtitle');
         document.getElementById('caseSearchInput').placeholder = t('casesSearch');
@@ -6632,8 +6925,46 @@ function renderMcpAppHtml(edition, surface) {
       }
 
       async function callTool(name, args) {
+        if (TRANSPORT === 'sidecar') {
+          const url = SIDECAR_TOKEN ? ('/api/tool?token=' + encodeURIComponent(SIDECAR_TOKEN)) : '/api/tool';
+          const headers = { 'Content-Type': 'application/json' };
+          if (SIDECAR_TOKEN) headers['X-Sidecar-Token'] = SIDECAR_TOKEN;
+          const fetcher = (window.sidecar && typeof window.sidecar.fetch === 'function')
+            ? window.sidecar.fetch
+            : fetch;
+          const resp = await fetcher(url, {
+            method: 'POST',
+            headers: headers,
+            body: JSON.stringify({ name: name, arguments: args || {} }),
+          });
+          if (!resp.ok) {
+            const errJson = await resp.json().catch(function () { return {}; });
+            throw new Error(errJson.error || ('HTTP ' + resp.status));
+          }
+          const res = await resp.json();
+          return { raw: res, data: extractToolPayload(res), isError: Boolean(res && res.isError) };
+        }
         const res = await rpcRequest('tools/call', { name: name, arguments: args || {} });
         return { raw: res, data: extractToolPayload(res), isError: Boolean(res && res.isError) };
+      }
+
+      async function sendPromptToHost(prompt) {
+        if (TRANSPORT === 'sidecar') {
+          const agent = window.sidecar && window.sidecar.agent;
+          if (agent && typeof agent.sendMessage === 'function' && window.sidecar.conversationId) {
+            await agent.sendMessage(prompt, window.sidecar.conversationId);
+            return;
+          }
+          if (agent && typeof agent.startConversation === 'function') {
+            await agent.startConversation(prompt);
+            return;
+          }
+          throw new Error('Sidecar agent API unavailable');
+        }
+        await rpcRequest('ui/message', {
+          role: 'user',
+          content: [{ type: 'text', text: prompt }],
+        });
       }
 
       const autoProbedIds = new Set();
@@ -6697,7 +7028,7 @@ function renderMcpAppHtml(edition, surface) {
       }
 
       function updateModelContext() {
-        if (!hostConnected || !state) return;
+        if (TRANSPORT === 'sidecar' || !hostConnected || !state) return;
         const ready = (state.adapters || []).filter(function (a) { return isConnected(a); }).map(function (a) { return a.id; });
         const detected = (state.adapters || []).filter(function (a) { return Boolean(a.appInstalled); }).map(function (a) { return a.id; });
         rpcRequest('ui/update-model-context', {
@@ -6718,6 +7049,12 @@ function renderMcpAppHtml(edition, surface) {
         document.getElementById('navConnections').classList.toggle('active', activeView === 'connections');
         document.getElementById('navCases').classList.toggle('active', activeView === 'cases');
         document.getElementById('navSettings').classList.toggle('active', activeView === 'settings');
+        const mConn = document.getElementById('mNavConnections');
+        const mCases = document.getElementById('mNavCases');
+        const mSettings = document.getElementById('mNavSettings');
+        if (mConn) mConn.classList.toggle('active', activeView === 'connections');
+        if (mCases) mCases.classList.toggle('active', activeView === 'cases');
+        if (mSettings) mSettings.classList.toggle('active', activeView === 'settings');
         document.getElementById('btnOpenSettings').classList.toggle('active', activeView === 'settings');
         if (activeView === 'cases') renderCaseSpace();
       }
@@ -6757,6 +7094,8 @@ function renderMcpAppHtml(edition, surface) {
 
         document.getElementById('sbLicenseDot').classList.toggle('ok', activated);
         document.getElementById('hdrLicenseDot').classList.toggle('ok', activated);
+        const mLicDot = document.getElementById('mLicenseDot');
+        if (mLicDot) mLicDot.classList.toggle('ok', activated);
 
         // Inline banner on Connections view: show ONLY when unlicensed or edition mismatch
         const banner = document.getElementById('inlineLicenseBanner');
@@ -7156,6 +7495,8 @@ function renderMcpAppHtml(edition, surface) {
         const all = getCaseCatalog();
         const countEl = document.getElementById('sbCasesCount');
         if (countEl) countEl.textContent = String(all.length);
+        const mCountEl = document.getElementById('mCasesCount');
+        if (mCountEl) mCountEl.textContent = String(all.length);
 
         const btnA = document.getElementById('btnCaseLayoutA');
         const btnB = document.getElementById('btnCaseLayoutB');
@@ -7387,10 +7728,7 @@ function renderMcpAppHtml(edition, surface) {
           const ready = isCaseReady(c);
           selectedCaseId = null;
           renderCaseModal();
-          rpcRequest('ui/message', {
-            role: 'user',
-            content: [{ type: 'text', text: prompt }],
-          }).then(function () {
+          sendPromptToHost(prompt).then(function () {
             toast(ready ? t('caseSentToast') : t('caseNotReadyToast'));
             appendLog('\u5DF2\u53D1\u9001\u6848\u4F8B\u5230\u5F53\u524D\u5BF9\u8BDD: ' + caseTitle(c));
           }).catch(function () {
@@ -7553,10 +7891,7 @@ function renderMcpAppHtml(edition, surface) {
             : ('Use the connected ' + id + ' adapter to inspect the active model/project.');
           selectedAdapterId = null;
           renderDetailModal();
-          rpcRequest('ui/message', {
-            role: 'user',
-            content: [{ type: 'text', text: prompt }],
-          }).then(function () { toast(isZh ? '\u5DF2\u53D1\u9001\u5230\u5BF9\u8BDD' : 'Sent to chat'); })
+          sendPromptToHost(prompt).then(function () { toast(isZh ? '\u5DF2\u53D1\u9001\u5230\u5BF9\u8BDD' : 'Sent to chat'); })
             .catch(function () { toast(prompt); });
           return;
         }
@@ -7573,7 +7908,7 @@ function renderMcpAppHtml(edition, surface) {
         try {
           if (action === 'setup') {
             appendLog('\u5F00\u59CB\u914D\u7F6E ' + id + ' ...');
-            const res = await callTool('connector_setup', { software_id: id, sync_host: 'chatgpt' });
+            const res = await callTool('connector_setup', { software_id: id, sync_host: PRIMARY_HOST });
             if (res.isError || !res.data || !res.data.ok) {
               const msg = (res.data && (res.data.detail || res.data.error || res.data.message)) || '\u914D\u7F6E\u5931\u8D25';
               toast(msg);
@@ -7663,6 +7998,13 @@ function renderMcpAppHtml(edition, surface) {
       document.getElementById('navConnections').addEventListener('click', function () { setView('connections'); });
       document.getElementById('navCases').addEventListener('click', function () { setView('cases'); });
       document.getElementById('navSettings').addEventListener('click', function () { setView('settings'); });
+      const mobileNavEl = document.getElementById('mobileNav');
+      if (mobileNavEl) {
+        mobileNavEl.addEventListener('click', function (e) {
+          const btn = e.target.closest('button[data-mobile-nav]');
+          if (btn) setView(btn.getAttribute('data-mobile-nav'));
+        });
+      }
 
       document.getElementById('caseSearchInput').addEventListener('input', renderCaseSpace);
       document.getElementById('caseLayoutSeg').addEventListener('click', function (e) {
@@ -7893,7 +8235,43 @@ function renderMcpAppHtml(edition, surface) {
         }
       });
 
+      function inferDarkFromColor(colorStr) {
+        if (!colorStr || typeof colorStr !== 'string') return null;
+        const c = colorStr.trim().toLowerCase();
+        const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(c);
+        if (hex) {
+          let h = hex[1];
+          if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+          const r = parseInt(h.slice(0, 2), 16);
+          const g = parseInt(h.slice(2, 4), 16);
+          const b = parseInt(h.slice(4, 6), 16);
+          return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 128;
+        }
+        const rgb = /^rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/.exec(c);
+        if (rgb) {
+          return (0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3])) < 128;
+        }
+        return null;
+      }
+
+      if (TRANSPORT === 'sidecar') {
+        window.addEventListener('message', function (event) {
+          if (event.data && event.data.type === 'theme-change' && event.data.payload && event.data.payload.cssVariables) {
+            const vars = event.data.payload.cssVariables;
+            const dark = inferDarkFromColor(vars['--background'] || vars['background']);
+            if (dark !== null) {
+              document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+            }
+          }
+        });
+      }
+
       async function bootBridge() {
+        if (TRANSPORT === 'sidecar') {
+          hostConnected = true;
+          void refreshStatus(true);
+          return;
+        }
         if (window.parent === window) return;
         try {
           const initRes = await rpcRequest('ui/initialize', {
@@ -8350,6 +8728,7 @@ var ConnectorMcpServer = class {
     const syncableCount = this.collectSyncableHostServers({ includeDisabled: false }).length;
     return {
       edition: EDITION_SPECS[this.config.edition],
+      primaryHost: this.config.primaryHost ?? "chatgpt",
       homeDir: this.config.homeDir,
       license,
       adapters,
@@ -8361,13 +8740,18 @@ var ConnectorMcpServer = class {
   resolveTargetCodexConfigPath() {
     return this.config.codexConfigPath ?? resolveChatGptConfigTomlPath();
   }
+  resolveTargetAntigravityConfigPath() {
+    return this.config.antigravityConfigPath ?? resolveAntigravityMcpConfigPath();
+  }
+  isAntigravityPrimary() {
+    return this.config.primaryHost === "antigravity";
+  }
   collectSyncableHostServers(options = {}) {
     const includeDisabled = options.includeDisabled ?? false;
     const registry = this.provisioner.readRegistry();
     const allowedIds = adaptersForEdition(this.config.edition).map((a) => a.id);
     const allowed = new Set(allowedIds);
-    const codexPath = this.resolveTargetCodexConfigPath();
-    const hostRead = existsSync10(codexPath) ? readChatGptDesktopMcpServers(codexPath) : null;
+    const hostRead = this.isAntigravityPrimary() ? existsSync10(this.resolveTargetAntigravityConfigPath()) ? readAntigravityMcpServers(this.resolveTargetAntigravityConfigPath()) : null : existsSync10(this.resolveTargetCodexConfigPath()) ? readChatGptDesktopMcpServers(this.resolveTargetCodexConfigPath()) : null;
     const existingHost = hostRead && hostRead.exists ? new Map(hostRead.servers.map((s) => [s.name, s])) : null;
     const byCanonicalId = /* @__PURE__ */ new Map();
     for (const record of Object.values(registry)) {
@@ -8435,7 +8819,8 @@ var ConnectorMcpServer = class {
         results.chatgpt = syncChatGptDesktopConfig([server], codexPath);
         return;
       }
-      results[hostId] = syncAgentHost(hostId, [server], { dshProfile, codexConfigPath: codexPath });
+      const extraConfigPath = hostId === "antigravity" && this.config.antigravityConfigPath ? { configPath: this.config.antigravityConfigPath } : {};
+      results[hostId] = syncAgentHost(hostId, [server], { dshProfile, codexConfigPath: codexPath, ...extraConfigPath });
     };
     if (isAgentHostId(host)) {
       syncTo(host);
@@ -8558,7 +8943,7 @@ var ConnectorMcpServer = class {
       if (!outcome.ok) {
         return jsonText({ ...outcome, stages }, true);
       }
-      const defaultSync = this.config.codexConfigPath ? "chatgpt" : "none";
+      const defaultSync = this.isAntigravityPrimary() ? "antigravity" : this.config.codexConfigPath ? "chatgpt" : "none";
       const syncHost = typeof rawArgs.sync_host === "string" ? rawArgs.sync_host : defaultSync;
       const dshProfile = typeof rawArgs.dsh_profile === "string" ? rawArgs.dsh_profile : "desktop";
       const hostSync = syncHost !== "none" ? this.syncSingleHostServer(outcome.record, syncHost, dshProfile) : void 0;
@@ -8577,22 +8962,43 @@ var ConnectorMcpServer = class {
       }
       const id = softwareId;
       const current = await this.provisioner.inspectAdapter(id);
-      const targetConfigPath = this.resolveTargetCodexConfigPath();
-      if (current.hostConfigured && current.hostServerName) {
-        toggleChatGptDesktopServer(current.hostServerName, enabled, targetConfigPath);
-      } else if (enabled) {
-        const record = this.provisioner.readRegistry()[id];
-        if (!record || !existsSync10(record.command)) {
-          return jsonText({ ok: false, error: `Software "${softwareId}" is not configured yet. Run connector_setup first.` }, true);
+      if (this.isAntigravityPrimary()) {
+        const explicitAgPath = this.config.antigravityConfigPath ?? void 0;
+        if (current.hostConfigured && current.hostServerName) {
+          toggleAntigravityMcpServer(current.hostServerName, enabled, explicitAgPath);
+        } else if (enabled) {
+          const record = this.provisioner.readRegistry()[id];
+          if (!record || !existsSync10(record.command)) {
+            return jsonText({ ok: false, error: `Software "${softwareId}" is not configured yet. Run connector_setup first.` }, true);
+          }
+          syncAgentHost("antigravity", [{
+            name: record.id,
+            transport: "stdio",
+            command: record.command,
+            args: record.args,
+            cwd: record.cwd,
+            env: record.env,
+            enabled: true
+          }], { ...explicitAgPath ? { configPath: explicitAgPath } : {} });
         }
-        syncChatGptDesktopConfig([{
-          name: record.id,
-          command: record.command,
-          args: record.args,
-          cwd: record.cwd,
-          env: record.env,
-          enabled: true
-        }], targetConfigPath);
+      } else {
+        const targetConfigPath = this.resolveTargetCodexConfigPath();
+        if (current.hostConfigured && current.hostServerName) {
+          toggleChatGptDesktopServer(current.hostServerName, enabled, targetConfigPath);
+        } else if (enabled) {
+          const record = this.provisioner.readRegistry()[id];
+          if (!record || !existsSync10(record.command)) {
+            return jsonText({ ok: false, error: `Software "${softwareId}" is not configured yet. Run connector_setup first.` }, true);
+          }
+          syncChatGptDesktopConfig([{
+            name: record.id,
+            command: record.command,
+            args: record.args,
+            cwd: record.cwd,
+            env: record.env,
+            enabled: true
+          }], targetConfigPath);
+        }
       }
       const payload = await this.buildStatusPayload();
       const updated = payload.adapters.find((a) => a.id === id);
@@ -8604,7 +9010,11 @@ var ConnectorMcpServer = class {
         return jsonText({ ok: false, error: `Software "${softwareId}" is not included in this edition.` }, true);
       }
       const id = softwareId;
-      if (this.config.codexConfigPath !== null) {
+      if (this.isAntigravityPrimary()) {
+        if (this.config.antigravityConfigPath !== null) {
+          removeAntigravityMcpServers(resolveAdapterHostServerNames(id), this.config.antigravityConfigPath ?? void 0);
+        }
+      } else if (this.config.codexConfigPath !== null) {
         const targetConfigPath = this.resolveTargetCodexConfigPath();
         if (existsSync10(targetConfigPath)) {
           removeChatGptDesktopServers(resolveAdapterHostServerNames(id), targetConfigPath);
@@ -8849,9 +9259,209 @@ var ConnectorMcpServer = class {
   }
 };
 
-// packages/mcp-server/src/wizard-server.ts
+// packages/mcp-server/src/sidecar-server.ts
+import { execFileSync } from "node:child_process";
+import { timingSafeEqual } from "node:crypto";
+import { existsSync as existsSync11, readFileSync as readFileSync9 } from "node:fs";
 import { createServer } from "node:http";
+import { homedir as homedir6 } from "node:os";
+import { join as join10 } from "node:path";
+var MAX_BODY_BYTES = 128 * 1024;
+var FALLBACK_PRELOAD_JS = [
+  "(function(){",
+  "  const params = new URLSearchParams(window.location.search);",
+  '  const token = params.get("token") || "";',
+  '  const conversationId = params.get("conversationId") || "";',
+  "  function secureFetch(url, options = {}) {",
+  "    const headers = new Headers(options.headers || {});",
+  '    if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");',
+  '    if (token) headers.set("X-Sidecar-Token", token);',
+  "    return fetch(url, { ...options, headers });",
+  "  }",
+  "  window.sidecar = { conversationId, fetch: secureFetch };",
+  "})();"
+].join("\n");
+function loadOfficialPreloadJs(env) {
+  const candidates = [
+    env.ANTIGRAVITY_APP_DATA_DIR ? join10(env.ANTIGRAVITY_APP_DATA_DIR, "lib", "node_modules", "sidecar_sdk", "preload.js") : "",
+    join10(homedir6(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "preload.js")
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (existsSync11(candidate)) {
+      try {
+        return readFileSync9(candidate, "utf8");
+      } catch {
+      }
+    }
+  }
+  return FALLBACK_PRELOAD_JS;
+}
 function sendJson(res, status, payload) {
+  res.statusCode = status;
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.setHeader("cache-control", "no-store");
+  res.end(JSON.stringify(payload));
+}
+async function readJsonBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const raw of req) {
+    const buf = raw;
+    total += buf.byteLength;
+    if (total > MAX_BODY_BYTES) throw new Error("Request body too large.");
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) return {};
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Request JSON body must be an object.");
+  }
+  return parsed;
+}
+function execAgentApi(args, env, projectId) {
+  const exe = env.ANTIGRAVITY_AGENTAPI_EXE;
+  if (!exe && (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN)) {
+    throw new Error("Antigravity agentapi is unavailable outside a live Antigravity sidecar session.");
+  }
+  const childEnv = { ...env };
+  if (projectId) childEnv.ANTIGRAVITY_PROJECT_ID = projectId;
+  const file = exe || "agentapi";
+  const execArgs = exe ? ["agentapi", ...args] : [...args];
+  const out = execFileSync(file, execArgs, { encoding: "utf8", env: childEnv, windowsHide: true });
+  return out.trim() ? JSON.parse(out) : {};
+}
+async function startSidecarServer(config, options = {}) {
+  const env = options.env ?? process.env;
+  const requestedPort = options.port !== void 0 ? options.port : Number.parseInt(env.ANTIGRAVITY_SIDECAR_WEB_PORT ?? "0", 10);
+  const port = Number.isInteger(requestedPort) && requestedPort >= 0 && requestedPort <= 65535 ? requestedPort : 0;
+  const host = options.host ?? "127.0.0.1";
+  const cleanToken = (options.token ?? env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? "").trim();
+  const effectiveConfig = {
+    ...config,
+    primaryHost: "antigravity"
+  };
+  const mcpServer = new ConnectorMcpServer(effectiveConfig);
+  const preloadJs = loadOfficialPreloadJs(env);
+  const html = renderMcpAppHtml(effectiveConfig.edition, "global", {
+    transport: "sidecar",
+    primaryHost: "antigravity"
+  });
+  const isAuthorized = (req, url) => {
+    if (url.pathname === "/preload.js") return true;
+    if (!cleanToken) return true;
+    const rawHeader = req.headers["x-sidecar-token"];
+    const provided = String(
+      (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader) || url.searchParams.get("token") || ""
+    );
+    const providedBuf = Buffer.from(provided, "utf8");
+    const expectedBuf = Buffer.from(cleanToken, "utf8");
+    if (providedBuf.length !== expectedBuf.length) return false;
+    return timingSafeEqual(providedBuf, expectedBuf);
+  };
+  const server = createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", `http://${host}`);
+      try {
+        if (req.method === "GET" && url.pathname === "/preload.js") {
+          res.statusCode = 200;
+          res.setHeader("content-type", "application/javascript; charset=utf-8");
+          res.setHeader("cache-control", "no-store");
+          res.end(preloadJs);
+          return;
+        }
+        if (req.method === "GET" && url.pathname === "/") {
+          res.statusCode = 200;
+          res.setHeader("content-type", "text/html; charset=utf-8");
+          res.setHeader("cache-control", "no-store");
+          res.end(html);
+          return;
+        }
+        if (!isAuthorized(req, url)) {
+          sendJson(res, 401, { error: "unauthorized" });
+          return;
+        }
+        if (req.method === "GET" && url.pathname === "/api/status") {
+          const statusRes = await mcpServer.callTool("connector_status", {});
+          sendJson(res, 200, {
+            version: CONNECTOR_VERSION,
+            host: "antigravity",
+            ...statusRes.structuredContent ?? {}
+          });
+          return;
+        }
+        if (req.method === "POST" && url.pathname === "/api/tool") {
+          const body = await readJsonBody(req);
+          const name = typeof body.name === "string" ? body.name.trim() : "";
+          if (!name) {
+            sendJson(res, 400, { isError: true, error: "Missing tool name." });
+            return;
+          }
+          const rawArgs = body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments) ? body.arguments : {};
+          const result = await mcpServer.callTool(name, rawArgs);
+          sendJson(res, 200, result);
+          return;
+        }
+        if (req.method === "POST" && url.pathname === "/_sidecar/send-message") {
+          const body = await readJsonBody(req);
+          const convId = typeof body.conversationId === "string" ? body.conversationId : "";
+          const message = typeof body.message === "string" ? body.message : "";
+          const title = typeof body.title === "string" ? body.title : void 0;
+          const projectId = typeof body.projectId === "string" ? body.projectId : void 0;
+          if (!convId || !message) {
+            sendJson(res, 400, { error: "conversationId and message are required." });
+            return;
+          }
+          const args = ["send-message"];
+          if (title) args.push("--title", title);
+          args.push(convId, message);
+          sendJson(res, 200, execAgentApi(args, env, projectId));
+          return;
+        }
+        if (req.method === "POST" && url.pathname === "/_sidecar/new-conversation") {
+          const body = await readJsonBody(req);
+          const message = typeof body.message === "string" ? body.message : "";
+          const model = typeof body.model === "string" && body.model ? body.model : "flash";
+          const projectId = typeof body.projectId === "string" ? body.projectId : void 0;
+          if (!message) {
+            sendJson(res, 400, { error: "message is required." });
+            return;
+          }
+          sendJson(res, 200, execAgentApi(["new-conversation", "--model", model, message], env, projectId));
+          return;
+        }
+        if (req.method === "POST" && url.pathname === "/_sidecar/get-conversation-metadata") {
+          const body = await readJsonBody(req);
+          const convId = typeof body.conversationId === "string" ? body.conversationId : "";
+          if (!convId) {
+            sendJson(res, 400, { error: "conversationId is required." });
+            return;
+          }
+          sendJson(res, 200, execAgentApi(["get-conversation-metadata", convId], env));
+          return;
+        }
+        sendJson(res, 404, { error: "Not found" });
+      } catch (err) {
+        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
+    })();
+  });
+  await new Promise((resolve2, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => resolve2());
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : port;
+  return {
+    port: actualPort,
+    url: `http://${host}:${actualPort}`,
+    close: () => new Promise((resolve2, reject) => server.close((err) => err ? reject(err) : resolve2()))
+  };
+}
+
+// packages/mcp-server/src/wizard-server.ts
+import { createServer as createServer2 } from "node:http";
+function sendJson2(res, status, payload) {
   res.statusCode = status;
   res.setHeader("content-type", "application/json; charset=utf-8");
   res.setHeader("cache-control", "no-store");
@@ -9052,7 +9662,7 @@ async function startWizardServer(config, options = {}) {
   const provisioner = new ConnectorProvisioner(config);
   const editionSpec = EDITION_SPECS[config.edition];
   const html = renderWizardHtml(editionSpec.nameZh, editionSpec.slug);
-  const server = createServer((req, res) => {
+  const server = createServer2((req, res) => {
     void (async () => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       try {
@@ -9069,7 +9679,7 @@ async function startWizardServer(config, options = {}) {
           const verified = verifyLicense(activeKey, pubKey);
           const license = devBypass ? { activated: true, edition: config.edition, customer: "Developer Mode", expiresAt: null, machineFingerprint: computeMachineFingerprint() } : verified.valid ? { activated: true, licenseId: verified.payload.id, edition: verified.payload.edition, customer: verified.payload.customer, expiresAt: verified.payload.expiresAt, machineFingerprint: computeMachineFingerprint() } : { activated: false, code: verified.code, message: verified.message, machineFingerprint: computeMachineFingerprint() };
           const adapters = await provisioner.listEditionAdapters();
-          sendJson(res, 200, { edition: editionSpec, homeDir: config.homeDir, license, adapters });
+          sendJson2(res, 200, { edition: editionSpec, homeDir: config.homeDir, license, adapters });
           return;
         }
         if (req.method === "POST" && url.pathname === "/api/license") {
@@ -9081,18 +9691,18 @@ async function startWizardServer(config, options = {}) {
             publicKeyPem: config.publicKeyPem,
             activationApiUrl: config.activationApiUrl
           });
-          sendJson(res, outcome.ok ? 200 : 400, outcome);
+          sendJson2(res, outcome.ok ? 200 : 400, outcome);
           return;
         }
         if (req.method === "POST" && url.pathname === "/api/setup") {
           const body = await readJson(req);
           const id = typeof body.id === "string" ? body.id : void 0;
           if (!id || !isAdapterInEdition(id, config.edition)) {
-            sendJson(res, 400, { ok: false, stage: "license", detail: "Software adapter is not part of this edition." });
+            sendJson2(res, 400, { ok: false, stage: "license", detail: "Software adapter is not part of this edition." });
             return;
           }
           const outcome = await provisioner.setup(id);
-          sendJson(res, outcome.ok ? 200 : 400, outcome);
+          sendJson2(res, outcome.ok ? 200 : 400, outcome);
           return;
         }
         if (req.method === "POST" && url.pathname === "/api/sync-host") {
@@ -9105,7 +9715,7 @@ async function startWizardServer(config, options = {}) {
           const allowed = new Set(allowedIds);
           const servers = Object.values(registry).filter((r) => allowed.has(r.id)).map((r) => ({ name: r.id, command: r.command, args: r.args, cwd: r.cwd, env: r.env, enabled: true }));
           if (servers.length === 0) {
-            sendJson(res, 200, { synced: false, message: "\u8BF7\u5148\u81F3\u5C11\u914D\u7F6E\u4E00\u4E2A\u5DE5\u7A0B\u8F6F\u4EF6\u9002\u914D\u5668\u3002" });
+            sendJson2(res, 200, { synced: false, message: "\u8BF7\u5148\u81F3\u5C11\u914D\u7F6E\u4E00\u4E2A\u5DE5\u7A0B\u8F6F\u4EF6\u9002\u914D\u5668\u3002" });
             return;
           }
           const targets = {};
@@ -9118,12 +9728,12 @@ async function startWizardServer(config, options = {}) {
             const list = host2 === "detected" ? detected : detected.length > 0 ? detected : ALL_AGENT_HOSTS.slice(0, 3);
             for (const h of list) targets[h] = syncAgentHost(h, servers, { dshProfile });
           }
-          sendJson(res, 200, { synced: Object.keys(targets).length > 0, count: servers.length, targets });
+          sendJson2(res, 200, { synced: Object.keys(targets).length > 0, count: servers.length, targets });
           return;
         }
-        sendJson(res, 404, { error: "Not found" });
+        sendJson2(res, 404, { error: "Not found" });
       } catch (err) {
-        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+        sendJson2(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }
     })();
   });
@@ -9155,8 +9765,11 @@ async function main() {
   const bundledMcpDir = readFlag(args, "--bundled-mcp") ?? process.env.ENGIAXIS_BUNDLED_MCP_DIR;
   const publicKeyPath = readFlag(args, "--public-key");
   if (publicKeyPath) process.env.ENGIAXIS_PUBLIC_KEY_PATH = publicKeyPath;
+  const primaryHostRaw = readFlag(args, "--primary-host") ?? process.env.ENGIAXIS_PRIMARY_HOST;
+  const primaryHost = primaryHostRaw === "antigravity" || command === "sidecar" ? "antigravity" : "chatgpt";
   const config = createDefaultConfig({
     edition,
+    primaryHost,
     ...homeDir ? { homeDir } : {},
     ...bundledMcpDir ? { bundledMcpDir } : {},
     allowDevBypass: process.env.ENGIAXIS_DEV_BYPASS_LICENSE === "1"
@@ -9164,6 +9777,22 @@ async function main() {
   if (command === "mcp") {
     const server = new ConnectorMcpServer(config);
     server.startStdio();
+    return;
+  }
+  if (command === "sidecar") {
+    const portArg = readFlag(args, "--port");
+    const parsedPort = portArg ? Number.parseInt(portArg, 10) : void 0;
+    const handle = await startSidecarServer(config, {
+      ...parsedPort !== void 0 && Number.isInteger(parsedPort) ? { port: parsedPort } : {}
+    });
+    console.log(`[sidecar] listening on 127.0.0.1:${handle.port}`);
+    const shutdown = () => {
+      void handle.close().finally(() => {
+        process.exit(0);
+      });
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
     return;
   }
   if (command === "wizard") {
@@ -9271,7 +9900,7 @@ async function main() {
     return;
   }
   console.error(`Unknown command: ${command}`);
-  console.error("Available commands: mcp | wizard | status | detect | setup | probe | activate | sync-host | machine-id");
+  console.error("Available commands: mcp | sidecar | wizard | status | detect | setup | probe | activate | sync-host | machine-id");
   process.exitCode = 2;
 }
 void main();
