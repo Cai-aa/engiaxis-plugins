@@ -2084,12 +2084,141 @@ function constrainFastMcpDependencies(dependencies, pythonSources) {
 }
 
 // packages/core/dist/license.js
+import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import { existsSync as existsSync2, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { cpus, hostname, networkInterfaces, platform, arch } from "node:os";
 import { dirname as dirname3, join as join2 } from "node:path";
 var LICENSE_PREFIX = "EA1";
-function computeMachineFingerprint() {
+var VIRTUAL_NIC_NAME_PATTERN = /(?:vethernet|wsl|hyper-v|vmware|vmnet|virtualbox|vbox|docker|tailscale|wireguard|zerotier|hamachi|radmin|clash|mihomo|sing-box|v2ray|tun\d*|tap\d*|utun|bluetooth|npcap|loopback|virtual|^br-|^veth|^wg\d*)/i;
+var VIRTUAL_MAC_PREFIXES = [
+  "00:15:5d:",
+  // Microsoft Hyper-V / WSL2 (regenerated randomly on reboot!)
+  "00:50:56:",
+  // VMware
+  "00:0c:29:",
+  // VMware
+  "00:05:69:",
+  // VMware
+  "08:00:27:",
+  // VirtualBox
+  "0a:00:27:",
+  // VirtualBox
+  "02:42:",
+  // Docker bridge
+  "52:54:00:",
+  // QEMU / KVM
+  "00:1c:42:",
+  // Parallels
+  "00:03:ff:"
+  // Microsoft Virtual PC
+];
+function isVirtualNetworkInterface(interfaceName, mac) {
+  const normalizedMac = mac.trim().toLowerCase();
+  if (!normalizedMac || normalizedMac === "00:00:00:00:00:00")
+    return true;
+  if (VIRTUAL_NIC_NAME_PATTERN.test(interfaceName))
+    return true;
+  if (VIRTUAL_MAC_PREFIXES.some((prefix) => normalizedMac.startsWith(prefix)))
+    return true;
+  const firstOctet = Number.parseInt(normalizedMac.slice(0, 2), 16);
+  if (Number.isFinite(firstOctet) && (firstOctet & 2) !== 0)
+    return true;
+  return false;
+}
+var cachedOsMachineId;
+function readWindowsMachineGuid() {
+  const queries = [
+    ["HKLM\\SOFTWARE\\Microsoft\\Cryptography", "MachineGuid"],
+    ["HKLM\\SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001", "HwProfileGuid"]
+  ];
+  for (const [keyPath, valueName] of queries) {
+    try {
+      const out = execFileSync("reg.exe", ["query", keyPath, "/v", valueName], {
+        encoding: "utf8",
+        timeout: 3e3,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"]
+      });
+      const match = new RegExp(`${valueName}\\s+REG_\\w+\\s+([^\\r\\n]+)`, "i").exec(out);
+      const val = match?.[1]?.trim().replace(/^\{|\}$/g, "").toLowerCase();
+      if (val && val.length >= 8)
+        return `win-guid:${val}`;
+    } catch {
+    }
+  }
+  return null;
+}
+function readMacOsPlatformUuid() {
+  try {
+    const out = execFileSync("ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
+      encoding: "utf8",
+      timeout: 3e3,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    const match = /"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(out);
+    const val = match?.[1]?.trim().toLowerCase();
+    if (val && val.length >= 8)
+      return `mac-uuid:${val}`;
+  } catch {
+  }
+  return null;
+}
+function readLinuxMachineId() {
+  for (const filePath of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
+    if (!existsSync2(filePath))
+      continue;
+    try {
+      const val = readFileSync(filePath, "utf8").trim().toLowerCase();
+      if (val && val.length >= 8)
+        return `linux-id:${val}`;
+    } catch {
+    }
+  }
+  return null;
+}
+function readOsMachineId(targetPlatform = platform()) {
+  if (targetPlatform === platform() && cachedOsMachineId !== void 0) {
+    return cachedOsMachineId;
+  }
+  let result = null;
+  if (targetPlatform === "win32")
+    result = readWindowsMachineGuid();
+  else if (targetPlatform === "darwin")
+    result = readMacOsPlatformUuid();
+  else if (targetPlatform === "linux")
+    result = readLinuxMachineId();
+  if (targetPlatform === platform()) {
+    cachedOsMachineId = result;
+  }
+  return result;
+}
+function computeMachineFingerprintFromInputs(inputs) {
+  const osId = inputs.osMachineId?.trim().toLowerCase();
+  if (osId) {
+    const raw2 = ["v2", inputs.platform, inputs.arch, inputs.cpuModel, osId].join("|");
+    return createHash("sha256").update(raw2).digest("hex").slice(0, 16).toUpperCase();
+  }
+  const physicalMacs = [];
+  for (const item of inputs.interfaces ?? []) {
+    if (item.internal)
+      continue;
+    if (!isVirtualNetworkInterface(item.name, item.mac)) {
+      physicalMacs.push(item.mac.trim().toLowerCase());
+    }
+  }
+  physicalMacs.sort();
+  const raw = [
+    "v2-mac",
+    (inputs.hostname ?? "").toLowerCase(),
+    inputs.platform,
+    inputs.arch,
+    inputs.cpuModel,
+    physicalMacs[0] ?? "no-mac"
+  ].join("|");
+  return createHash("sha256").update(raw).digest("hex").slice(0, 16).toUpperCase();
+}
+function computeLegacyMachineFingerprint() {
   const macs = [];
   const nets = networkInterfaces();
   for (const entries of Object.values(nets)) {
@@ -2103,6 +2232,35 @@ function computeMachineFingerprint() {
   const cpuModel = cpus()[0]?.model ?? "unknown-cpu";
   const raw = [hostname().toLowerCase(), platform(), arch(), cpuModel, macs[0] ?? "no-mac"].join("|");
   return createHash("sha256").update(raw).digest("hex").slice(0, 16).toUpperCase();
+}
+function computeMachineFingerprint() {
+  const osMachineId = readOsMachineId();
+  const cpuModel = cpus()[0]?.model ?? "unknown-cpu";
+  if (osMachineId) {
+    return computeMachineFingerprintFromInputs({
+      osMachineId,
+      platform: platform(),
+      arch: arch(),
+      cpuModel
+    });
+  }
+  const interfaces = [];
+  const nets = networkInterfaces();
+  for (const [ifaceName, entries] of Object.entries(nets)) {
+    for (const entry of entries ?? []) {
+      if (entry.mac) {
+        interfaces.push({ name: ifaceName, mac: entry.mac, internal: entry.internal });
+      }
+    }
+  }
+  return computeMachineFingerprintFromInputs({
+    osMachineId: null,
+    platform: platform(),
+    arch: arch(),
+    cpuModel,
+    hostname: hostname(),
+    interfaces
+  });
 }
 function verifyLicense(rawLicenseKey, publicKeyPem, options = {}) {
   const trimmed = rawLicenseKey?.trim() ?? "";
@@ -2162,13 +2320,26 @@ function verifyLicense(rawLicenseKey, publicKeyPem, options = {}) {
     }
   }
   if (payload.machine !== null) {
-    const currentMachine = (options.machineFingerprint ?? computeMachineFingerprint()).toUpperCase();
-    if (payload.machine.toUpperCase() !== currentMachine) {
-      return {
-        valid: false,
-        code: "machine-mismatch",
-        message: `License ${payload.id} is bound to machine ${payload.machine}, but this machine is ${currentMachine}.`
-      };
+    const bound = payload.machine.toUpperCase();
+    if (options.machineFingerprint !== void 0) {
+      const explicitMachine = options.machineFingerprint.toUpperCase();
+      if (bound !== explicitMachine) {
+        return {
+          valid: false,
+          code: "machine-mismatch",
+          message: `License ${payload.id} is bound to machine ${payload.machine}, but this machine is ${explicitMachine}.`
+        };
+      }
+    } else {
+      const currentMachine = computeMachineFingerprint().toUpperCase();
+      const legacyMachine = computeLegacyMachineFingerprint().toUpperCase();
+      if (bound !== currentMachine && bound !== legacyMachine) {
+        return {
+          valid: false,
+          code: "machine-mismatch",
+          message: `License ${payload.id} is bound to machine ${payload.machine}, but this machine is ${currentMachine}.`
+        };
+      }
     }
   }
   return { valid: true, payload };
@@ -2610,12 +2781,12 @@ import { spawn as spawn2 } from "node:child_process";
 import { existsSync as existsSync9, mkdirSync as mkdirSync6, readFileSync as readFileSync8, writeFileSync as writeFileSync6 } from "node:fs";
 import { cp, mkdir as mkdir2, readdir, readFile, rename, rm } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
-import { dirname as dirname10, isAbsolute as isAbsolute3, join as join9 } from "node:path";
+import { dirname as dirname10, isAbsolute as isAbsolute4, join as join9 } from "node:path";
 
 // packages/core/dist/hosts/agent-hosts.js
 import { existsSync as existsSync8, mkdirSync as mkdirSync5, readFileSync as readFileSync7, writeFileSync as writeFileSync5 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
-import { dirname as dirname9, isAbsolute as isAbsolute2, join as join8 } from "node:path";
+import { dirname as dirname9, isAbsolute as isAbsolute3, join as join8 } from "node:path";
 
 // packages/core/dist/hosts/chatgpt-desktop.js
 import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync4, writeFileSync as writeFileSync2 } from "node:fs";
@@ -3054,20 +3225,80 @@ function syncDshProfileConfig(servers, profile = "desktop", patchPath = resolveD
 // packages/core/dist/hosts/workbuddy.js
 import { existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync6, writeFileSync as writeFileSync4 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { dirname as dirname8, join as join7 } from "node:path";
-function resolveWorkBuddyMcpJsonPath() {
-  const override = process.env.WORKBUDDY_MCP_CONFIG?.trim();
+import { dirname as dirname8, isAbsolute as isAbsolute2, join as join7 } from "node:path";
+function resolveWorkBuddyHomeDir() {
+  const override = process.env.WORKBUDDY_HOME?.trim();
   if (override)
     return override;
   const modernDir = join7(homedir3(), ".workbuddy-ai");
   const legacyDir = join7(homedir3(), ".workbuddy");
   if (existsSync7(join7(modernDir, "mcp.json")))
-    return join7(modernDir, "mcp.json");
+    return modernDir;
   if (existsSync7(legacyDir))
-    return join7(legacyDir, "mcp.json");
+    return legacyDir;
   if (existsSync7(modernDir))
-    return join7(modernDir, "mcp.json");
-  return join7(legacyDir, "mcp.json");
+    return modernDir;
+  return legacyDir;
+}
+function resolveWorkBuddyMcpJsonPath() {
+  const override = process.env.WORKBUDDY_MCP_CONFIG?.trim();
+  if (override)
+    return override;
+  return join7(resolveWorkBuddyHomeDir(), "mcp.json");
+}
+function readJsonObject(filePath) {
+  if (!existsSync7(filePath))
+    return {};
+  try {
+    const parsed = JSON.parse(readFileSync6(filePath, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+  }
+  return {};
+}
+function readWorkBuddyMcpServers(configPath = resolveWorkBuddyMcpJsonPath()) {
+  if (!existsSync7(configPath)) {
+    return { exists: false, configPath, servers: [] };
+  }
+  const root = readJsonObject(configPath);
+  const map = root.mcpServers;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    return { exists: true, configPath, servers: [] };
+  }
+  const servers = [];
+  for (const [name, raw] of Object.entries(map)) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+      continue;
+    const entry = raw;
+    const enabled = entry.disabled === true || entry.enabled === false ? false : true;
+    const url = typeof entry.url === "string" && entry.url.trim() ? entry.url.trim() : typeof entry.serverUrl === "string" && entry.serverUrl.trim() ? entry.serverUrl.trim() : void 0;
+    const command = typeof entry.command === "string" && entry.command.trim() ? entry.command.trim() : void 0;
+    const args = Array.isArray(entry.args) ? entry.args.filter((v) => typeof v === "string") : [];
+    const cwd = typeof entry.cwd === "string" && entry.cwd.trim() ? entry.cwd.trim() : void 0;
+    const env = {};
+    if (entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)) {
+      for (const [k, v] of Object.entries(entry.env)) {
+        if (typeof v === "string")
+          env[k] = v;
+      }
+    }
+    const transport = url && !command ? "http" : "stdio";
+    const commandValid = transport === "http" ? Boolean(url) : Boolean(command && (!isAbsolute2(command) || existsSync7(command)));
+    servers.push({
+      name,
+      transport,
+      enabled,
+      ...command ? { command } : {},
+      args,
+      ...cwd ? { cwd } : {},
+      env,
+      ...url ? { url } : {},
+      commandValid
+    });
+  }
+  return { exists: true, configPath, servers };
 }
 function upsertWorkBuddyMcpJson(existingContent, servers) {
   let root = {};
@@ -3088,7 +3319,8 @@ function upsertWorkBuddyMcpJson(existingContent, servers) {
       command: server.command,
       args: [...server.args],
       ...server.cwd ? { cwd: server.cwd } : {},
-      ...server.env && Object.keys(server.env).length > 0 ? { env: { ...server.env } } : {}
+      ...server.env && Object.keys(server.env).length > 0 ? { env: { ...server.env } } : {},
+      ...server.enabled === false ? { disabled: true } : {}
     };
   }
   root.mcpServers = existingMap;
@@ -3101,6 +3333,54 @@ function syncWorkBuddyDesktopConfig(servers, configPath = resolveWorkBuddyMcpJso
   mkdirSync4(dirname8(configPath), { recursive: true });
   writeFileSync4(configPath, next, "utf8");
   return { configPath, updatedServers: servers.map((s) => s.name) };
+}
+function toggleWorkBuddyMcpServer(serverName, enabled, configPath = resolveWorkBuddyMcpJsonPath()) {
+  if (!existsSync7(configPath))
+    return { updated: false, configPath };
+  const root = readJsonObject(configPath);
+  const map = root.mcpServers;
+  if (!map || typeof map !== "object" || Array.isArray(map))
+    return { updated: false, configPath };
+  const servers = { ...map };
+  const entry = servers[serverName];
+  if (!entry || typeof entry !== "object" || Array.isArray(entry))
+    return { updated: false, configPath };
+  const nextEntry = { ...entry };
+  if (enabled) {
+    delete nextEntry.disabled;
+    delete nextEntry.enabled;
+  } else {
+    nextEntry.disabled = true;
+  }
+  servers[serverName] = nextEntry;
+  root.mcpServers = servers;
+  writeFileSync4(configPath, `${JSON.stringify(root, null, 2)}
+`, "utf8");
+  return { updated: true, configPath };
+}
+function removeWorkBuddyMcpServers(serverNames, configPath = resolveWorkBuddyMcpJsonPath()) {
+  if (!existsSync7(configPath) || serverNames.length === 0) {
+    return { removed: [], configPath };
+  }
+  const root = readJsonObject(configPath);
+  const map = root.mcpServers;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    return { removed: [], configPath };
+  }
+  const servers = { ...map };
+  const removed = [];
+  for (const name of serverNames) {
+    if (name in servers) {
+      delete servers[name];
+      removed.push(name);
+    }
+  }
+  if (removed.length > 0) {
+    root.mcpServers = servers;
+    writeFileSync4(configPath, `${JSON.stringify(root, null, 2)}
+`, "utf8");
+  }
+  return { removed, configPath };
 }
 
 // packages/core/dist/hosts/agent-hosts.js
@@ -3515,7 +3795,7 @@ function isCommandAvailable(command) {
   if (!command || !command.trim())
     return false;
   const trimmed = command.trim();
-  const looksLikePath = isAbsolute2(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.includes("/") || trimmed.includes("\\");
+  const looksLikePath = isAbsolute3(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.includes("/") || trimmed.includes("\\");
   return looksLikePath ? existsSync8(trimmed) : true;
 }
 function readAntigravityMcpServers(configPath = resolveAntigravityMcpConfigPath()) {
@@ -3627,7 +3907,7 @@ function removeAntigravityMcpServers(serverNames, explicitConfigPath) {
 }
 function syncCustomMcpJsonFile(configPath, servers, containerKey = "auto") {
   const trimmedPath = configPath.trim();
-  if (!trimmedPath || !isAbsolute2(trimmedPath)) {
+  if (!trimmedPath || !isAbsolute3(trimmedPath)) {
     throw new Error("Custom MCP config path must be an absolute path to a JSON file.");
   }
   const existing = existsSync8(trimmedPath) ? readFileSync7(trimmedPath, "utf8") : "";
@@ -3751,9 +4031,10 @@ function createDefaultConfig(overrides = {}) {
     publicKeyPem: overrides.publicKeyPem,
     activationApiUrl: overrides.activationApiUrl,
     allowDevBypass: overrides.allowDevBypass ?? false,
-    primaryHost: overrides.primaryHost ?? (process.env.ENGIAXIS_PRIMARY_HOST === "antigravity" ? "antigravity" : "chatgpt"),
+    primaryHost: overrides.primaryHost ?? (process.env.ENGIAXIS_PRIMARY_HOST === "antigravity" ? "antigravity" : process.env.ENGIAXIS_PRIMARY_HOST === "dsh" ? "dsh" : process.env.ENGIAXIS_PRIMARY_HOST === "workbuddy" ? "workbuddy" : "chatgpt"),
     codexConfigPath: overrides.codexConfigPath !== void 0 ? overrides.codexConfigPath : overrides.homeDir === void 0 ? resolveChatGptConfigTomlPath() : null,
-    antigravityConfigPath: overrides.antigravityConfigPath !== void 0 ? overrides.antigravityConfigPath : overrides.homeDir === void 0 ? resolveAntigravityMcpConfigPath() : null
+    antigravityConfigPath: overrides.antigravityConfigPath !== void 0 ? overrides.antigravityConfigPath : overrides.homeDir === void 0 ? resolveAntigravityMcpConfigPath() : null,
+    workbuddyConfigPath: overrides.workbuddyConfigPath !== void 0 ? overrides.workbuddyConfigPath : overrides.homeDir === void 0 ? resolveWorkBuddyMcpJsonPath() : null
   };
 }
 function runtimePythonPath(runtimesDir, id, platform2 = process.platform) {
@@ -4028,7 +4309,15 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
           hostServers = new Map(readRes.servers.map((s) => [s.name, s]));
         }
       }
-    } else if (this.config.codexConfigPath) {
+    } else if (this.config.primaryHost === "workbuddy") {
+      const wbPath = this.config.workbuddyConfigPath;
+      if (wbPath) {
+        const readRes = readWorkBuddyMcpServers(wbPath);
+        if (readRes.exists) {
+          hostServers = new Map(readRes.servers.map((s) => [s.name, s]));
+        }
+      }
+    } else if (this.config.primaryHost !== "dsh" && this.config.codexConfigPath) {
       const readRes = readChatGptDesktopMcpServers(this.config.codexConfigPath);
       if (readRes.exists) {
         hostServers = new Map(readRes.servers.map((s) => [s.name, s]));
@@ -4093,7 +4382,15 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
           preloadedHostServers = new Map(readRes.servers.map((s) => [s.name, s]));
         }
       }
-    } else if (this.config.codexConfigPath) {
+    } else if (this.config.primaryHost === "workbuddy") {
+      const wbPath = this.config.workbuddyConfigPath;
+      if (wbPath) {
+        const readRes = readWorkBuddyMcpServers(wbPath);
+        if (readRes.exists) {
+          preloadedHostServers = new Map(readRes.servers.map((s) => [s.name, s]));
+        }
+      }
+    } else if (this.config.primaryHost !== "dsh" && this.config.codexConfigPath) {
       const readRes = readChatGptDesktopMcpServers(this.config.codexConfigPath);
       if (readRes.exists) {
         preloadedHostServers = new Map(readRes.servers.map((s) => [s.name, s]));
@@ -4146,7 +4443,7 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
     const envCtx = {
       homeDir: this.config.homeDir,
       sourceDir: resolvedSource.sourceDir,
-      ...detected.installed && isAbsolute3(detected.detail) ? { discoveredExecutable: detected.detail } : {},
+      ...detected.installed && isAbsolute4(detected.detail) ? { discoveredExecutable: detected.detail } : {},
       ...runtimeConfigPath ? { runtimeConfigPath } : {}
     };
     const env = {
@@ -4428,7 +4725,7 @@ function softwareIconsForEdition(edition) {
 }
 
 // packages/mcp-server/src/mcp-app-ui.ts
-var CONNECTOR_VERSION = "1.1.5";
+var CONNECTOR_VERSION = "1.1.7";
 var MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 function mcpAppUrisForEdition(edition) {
   return {
@@ -4576,7 +4873,7 @@ function renderMcpAppHtml(edition, surface, options = {}) {
   const title = sidebarTitleForEdition(edition);
   const accent = EDITION_ACCENT_PALETTE[edition];
   const transport = options.transport ?? "mcp-app";
-  const primaryHost = options.primaryHost ?? (transport === "sidecar" ? "antigravity" : "chatgpt");
+  const primaryHost = options.primaryHost ?? (transport === "sidecar" ? "antigravity" : transport === "dsh" ? "dsh" : transport === "workbuddy" ? "workbuddy" : "chatgpt");
   const iconsJson = JSON.stringify(softwareIconsForEdition(edition));
   const caseCoversJson = JSON.stringify(caseCoversForEdition(edition));
   const initialCasesJson = JSON.stringify(projectCasesForLicense(edition, false));
@@ -6944,10 +7241,41 @@ function renderMcpAppHtml(edition, surface, options = {}) {
           const res = await resp.json();
           return { raw: res, data: extractToolPayload(res), isError: Boolean(res && res.isError) };
         }
+        if (TRANSPORT === 'dsh') {
+          const resp = await fetch('api/tool', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: name, arguments: args || {} }),
+          });
+          if (!resp.ok) {
+            const errJson = await resp.json().catch(function () { return {}; });
+            throw new Error(errJson.error || errJson.message || ('HTTP ' + resp.status));
+          }
+          const res = await resp.json();
+          return { raw: res, data: extractToolPayload(res), isError: Boolean(res && res.isError) };
+        }
+        if (TRANSPORT === 'workbuddy') {
+          const url = SIDECAR_TOKEN ? ('/api/tool?token=' + encodeURIComponent(SIDECAR_TOKEN)) : '/api/tool';
+          const headers = { 'Content-Type': 'application/json' };
+          if (SIDECAR_TOKEN) headers['X-Connector-Token'] = SIDECAR_TOKEN;
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: headers,
+            body: JSON.stringify({ name: name, arguments: args || {} }),
+          });
+          if (!resp.ok) {
+            const errJson = await resp.json().catch(function () { return {}; });
+            throw new Error(errJson.error || errJson.message || ('HTTP ' + resp.status));
+          }
+          const res = await resp.json();
+          return { raw: res, data: extractToolPayload(res), isError: Boolean(res && res.isError) };
+        }
         const res = await rpcRequest('tools/call', { name: name, arguments: args || {} });
         return { raw: res, data: extractToolPayload(res), isError: Boolean(res && res.isError) };
       }
 
+      const dshPendingPrompts = new Map();
       async function sendPromptToHost(prompt) {
         if (TRANSPORT === 'sidecar') {
           const agent = window.sidecar && window.sidecar.agent;
@@ -6960,6 +7288,24 @@ function renderMcpAppHtml(edition, surface, options = {}) {
             return;
           }
           throw new Error('Sidecar agent API unavailable');
+        }
+        if (TRANSPORT === 'dsh' || TRANSPORT === 'workbuddy') {
+          if (window.parent === window) {
+            throw new Error('Host panel unavailable');
+          }
+          const sendType = TRANSPORT === 'workbuddy' ? 'engiaxis-wb-send-prompt' : 'engiaxis-dsh-send-prompt';
+          return new Promise(function (resolve, reject) {
+            const requestId = TRANSPORT + '-' + String(nextRpcId++);
+            const timer = setTimeout(function () {
+              dshPendingPrompts.delete(requestId);
+              reject(new Error('Host session dispatch timed out'));
+            }, 15000);
+            dshPendingPrompts.set(requestId, {
+              resolve: function () { clearTimeout(timer); resolve(); },
+              reject: function (err) { clearTimeout(timer); reject(err); },
+            });
+            window.parent.postMessage({ type: sendType, requestId: requestId, prompt: prompt }, '*');
+          });
         }
         await rpcRequest('ui/message', {
           role: 'user',
@@ -7028,7 +7374,7 @@ function renderMcpAppHtml(edition, surface, options = {}) {
       }
 
       function updateModelContext() {
-        if (TRANSPORT === 'sidecar' || !hostConnected || !state) return;
+        if (TRANSPORT === 'sidecar' || TRANSPORT === 'dsh' || TRANSPORT === 'workbuddy' || !hostConnected || !state) return;
         const ready = (state.adapters || []).filter(function (a) { return isConnected(a); }).map(function (a) { return a.id; });
         const detected = (state.adapters || []).filter(function (a) { return Boolean(a.appInstalled); }).map(function (a) { return a.id; });
         rpcRequest('ui/update-model-context', {
@@ -7953,7 +8299,7 @@ function renderMcpAppHtml(edition, surface, options = {}) {
                 await refreshStatus(true);
               }
               toast(t('uninstalledToast'));
-              appendLog(id + ' \u5DF2\u4ECE ChatGPT Desktop \u4E0E\u672C\u5730\u6CE8\u518C\u8868\u79FB\u9664\u3002');
+              appendLog(id + ' \u5DF2\u4ECE\u5BBF\u4E3B\u4E0E\u672C\u5730\u6CE8\u518C\u8868\u79FB\u9664\u3002');
             }
           } else if (action === 'probe') {
             appendLog('\u6D4B\u8BD5\u8FDE\u63A5 ' + id + ' ...');
@@ -8266,9 +8612,47 @@ function renderMcpAppHtml(edition, surface, options = {}) {
         });
       }
 
+      if (TRANSPORT === 'dsh' || TRANSPORT === 'workbuddy') {
+        const themeType = TRANSPORT === 'workbuddy' ? 'engiaxis-wb-theme' : 'engiaxis-dsh-theme';
+        const resultType = TRANSPORT === 'workbuddy' ? 'engiaxis-wb-send-prompt-result' : 'engiaxis-dsh-send-prompt-result';
+        window.addEventListener('message', function (event) {
+          const msg = event.data;
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === themeType) {
+            if (msg.theme === 'dark' || msg.theme === 'light') {
+              document.documentElement.setAttribute('data-theme', msg.theme);
+            }
+            if (typeof msg.lang === 'string') {
+              const nextZh = msg.lang.toLowerCase().startsWith('zh');
+              if (nextZh !== isZh) {
+                isZh = nextZh;
+                applyStaticLabels();
+                render();
+                renderCaseSpace();
+              }
+            }
+          } else if (msg.type === resultType && typeof msg.requestId === 'string') {
+            const waiter = dshPendingPrompts.get(msg.requestId);
+            if (waiter) {
+              dshPendingPrompts.delete(msg.requestId);
+              if (msg.ok) waiter.resolve();
+              else waiter.reject(new Error(msg.error || 'Host session dispatch failed'));
+            }
+          }
+        });
+      }
+
       async function bootBridge() {
         if (TRANSPORT === 'sidecar') {
           hostConnected = true;
+          void refreshStatus(true);
+          return;
+        }
+        if (TRANSPORT === 'dsh' || TRANSPORT === 'workbuddy') {
+          hostConnected = true;
+          if (window.parent !== window) {
+            window.parent.postMessage({ type: TRANSPORT === 'workbuddy' ? 'engiaxis-wb-ready' : 'engiaxis-dsh-ready' }, '*');
+          }
           void refreshStatus(true);
           return;
         }
@@ -8314,13 +8698,248 @@ function renderMcpAppHtml(edition, surface, options = {}) {
 `;
 }
 
+// packages/mcp-server/src/workbuddy-ui.ts
+import { randomBytes as randomBytes2, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
+var MAX_BODY_BYTES = 128 * 1024;
+function sendJson(res, status, payload) {
+  res.statusCode = status;
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.setHeader("cache-control", "no-store");
+  res.end(JSON.stringify(payload));
+}
+async function readJsonBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const raw of req) {
+    const buf = raw;
+    total += buf.byteLength;
+    if (total > MAX_BODY_BYTES) throw new Error("Request body exceeds 128 KiB limit.");
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) return {};
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Request JSON body must be an object.");
+  }
+  return parsed;
+}
+function tokensEqual(provided, expected) {
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+async function startWorkBuddyLoopbackServer(edition, dispatcher) {
+  const token = randomBytes2(24).toString("hex");
+  const html = renderMcpAppHtml(edition, "global", {
+    transport: "workbuddy",
+    primaryHost: "workbuddy"
+  });
+  const server = createServer((req, res) => {
+    void (async () => {
+      const url2 = new URL(req.url ?? "/", "http://127.0.0.1");
+      const rawHeader = req.headers["x-connector-token"];
+      const provided = String(
+        (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader) || url2.searchParams.get("token") || ""
+      );
+      if (!tokensEqual(provided, token)) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      try {
+        if (req.method === "GET" && url2.pathname === "/") {
+          res.statusCode = 200;
+          res.setHeader("content-type", "text/html; charset=utf-8");
+          res.setHeader("cache-control", "no-store");
+          res.end(html);
+          return;
+        }
+        if (req.method === "GET" && url2.pathname === "/api/status") {
+          const statusRes = await dispatcher.callTool("connector_status", {});
+          sendJson(res, 200, {
+            version: CONNECTOR_VERSION,
+            host: "workbuddy",
+            ...statusRes.structuredContent ?? {}
+          });
+          return;
+        }
+        if (req.method === "POST" && url2.pathname === "/api/tool") {
+          const body = await readJsonBody(req);
+          const name = typeof body.name === "string" ? body.name.trim() : "";
+          if (!name) {
+            sendJson(res, 400, { isError: true, error: "Missing tool name." });
+            return;
+          }
+          const rawArgs = body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments) ? body.arguments : {};
+          const result = await dispatcher.callTool(name, rawArgs);
+          sendJson(res, 200, result);
+          return;
+        }
+        sendJson(res, 404, { error: "Not found" });
+      } catch (err) {
+        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
+    })();
+  });
+  server.requestTimeout = 0;
+  server.headersTimeout = 0;
+  await new Promise((resolve2, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve2());
+  });
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const origin = `http://127.0.0.1:${port}`;
+  const url = `${origin}/?token=${encodeURIComponent(token)}`;
+  return {
+    port,
+    origin,
+    url,
+    token,
+    close: () => new Promise((resolve2, reject) => server.close((err) => err ? reject(err) : resolve2()))
+  };
+}
+function escapeHtmlAttr(value) {
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function renderWorkBuddyShellHtml(edition, loopbackUrl) {
+  const title = sidebarTitleForEdition(edition);
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${escapeHtmlAttr(title)}</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;min-height:740px;overflow:hidden;background:transparent}
+#ea-wb-frame{display:block;width:100%;height:100%;min-height:740px;border:0;background:transparent}
+</style>
+</head>
+<body>
+<iframe id="ea-wb-frame" src="${escapeHtmlAttr(loopbackUrl)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" allow="clipboard-write; fullscreen"></iframe>
+<script>
+(function () {
+  var frame = document.getElementById('ea-wb-frame');
+  var rpcId = 1;
+  var pending = new Map();
+  var latestTheme = null;
+  var latestLang = null;
+
+  function reportSize() {
+    var h = Math.max(window.innerHeight || document.documentElement.clientHeight || 0, 760);
+    if (window.parent !== window) {
+      window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: h } }, '*');
+    }
+  }
+
+  function pushThemeToInner() {
+    if (!frame || !frame.contentWindow) return;
+    var dark = latestTheme === 'dark' || (!latestTheme && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    frame.contentWindow.postMessage({
+      type: 'engiaxis-wb-theme',
+      theme: dark ? 'dark' : 'light',
+      lang: latestLang || (navigator.language || 'zh')
+    }, '*');
+  }
+
+  function sendHostRpc(method, params) {
+    return new Promise(function (resolve, reject) {
+      if (window.parent === window) { reject(new Error('No MCP App host parent')); return; }
+      var id = rpcId++;
+      var timer = setTimeout(function () { pending.delete(id); reject(new Error('Host RPC timeout')); }, 15000);
+      pending.set(id, {
+        resolve: function (v) { clearTimeout(timer); resolve(v); },
+        reject: function (e) { clearTimeout(timer); reject(e); }
+      });
+      window.parent.postMessage({ jsonrpc: '2.0', id: id, method: method, params: params }, '*');
+    });
+  }
+
+  window.addEventListener('message', function (ev) {
+    var msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (frame && ev.source === frame.contentWindow) {
+      if (msg.type === 'engiaxis-wb-ready') {
+        pushThemeToInner();
+        return;
+      }
+      if (msg.type === 'engiaxis-wb-send-prompt' && typeof msg.requestId === 'string' && typeof msg.prompt === 'string') {
+        var reqId = msg.requestId;
+        sendHostRpc('ui/message', { role: 'user', content: [{ type: 'text', text: msg.prompt }] }).then(
+          function () { frame.contentWindow.postMessage({ type: 'engiaxis-wb-send-prompt-result', requestId: reqId, ok: true }, '*'); },
+          function (err) { frame.contentWindow.postMessage({ type: 'engiaxis-wb-send-prompt-result', requestId: reqId, ok: false, error: err && err.message ? err.message : String(err) }, '*'); }
+        );
+      }
+      return;
+    }
+    if (msg.jsonrpc === '2.0') {
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        var w = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) w.reject(new Error(msg.error.message || 'RPC error'));
+        else w.resolve(msg.result);
+        return;
+      }
+      if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
+        if (msg.params.theme === 'dark' || msg.params.theme === 'light') latestTheme = msg.params.theme;
+        if (typeof msg.params.locale === 'string') latestLang = msg.params.locale;
+        pushThemeToInner();
+      } else if (msg.method === 'ping' && msg.id !== undefined) {
+        window.parent.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+      }
+    }
+  });
+
+  reportSize();
+  window.addEventListener('resize', reportSize);
+  frame.addEventListener('load', pushThemeToInner);
+  sendHostRpc('ui/initialize', {
+    protocolVersion: '2026-01-26',
+    appInfo: { name: ${JSON.stringify(`engiaxis-connector-${edition}`)}, version: ${JSON.stringify(CONNECTOR_VERSION)} },
+    appCapabilities: { availableDisplayModes: ['fullscreen', 'inline'] }
+  }).then(function (res) {
+    if (res && res.hostContext) {
+      if (res.hostContext.theme === 'dark' || res.hostContext.theme === 'light') latestTheme = res.hostContext.theme;
+      if (typeof res.hostContext.locale === 'string') latestLang = res.hostContext.locale;
+      pushThemeToInner();
+    }
+    if (window.parent !== window) {
+      window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
+    }
+  }).catch(function () {});
+})();
+</script>
+</body>
+</html>`;
+}
+
 // packages/mcp-server/src/mcp-server.ts
 var ConnectorMcpServer = class {
-  constructor(config) {
+  constructor(config, options = {}) {
     this.config = config;
     this.provisioner = new ConnectorProvisioner(config);
+    this.dshBridge = options.dshBridge;
   }
   provisioner;
+  dshBridge;
+  workbuddyLoopback;
+  ensureWorkBuddyLoopback() {
+    if (!this.workbuddyLoopback) {
+      this.workbuddyLoopback = startWorkBuddyLoopbackServer(this.config.edition, this);
+    }
+    return this.workbuddyLoopback;
+  }
+  async close() {
+    if (this.workbuddyLoopback) {
+      const handle = await this.workbuddyLoopback.catch(() => void 0);
+      this.workbuddyLoopback = void 0;
+      if (handle) await handle.close();
+    }
+  }
+  getProvisioner() {
+    return this.provisioner;
+  }
   getToolDefinitions() {
     const editionSpec = EDITION_SPECS[this.config.edition];
     const sidebarTitle = sidebarTitleForEdition(this.config.edition);
@@ -8332,6 +8951,24 @@ var ConnectorMcpServer = class {
       openWorldHint: false
     };
     return [
+      {
+        name: "connector_open_ui",
+        title: sidebarTitle,
+        description: `Open the interactive ${editionSpec.nameEn} MCP App visual workspace (Connections, Case Space, and Commercial License) directly inside the host UI.`,
+        inputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false
+        },
+        icons: entrypointIconsForEdition(this.config.edition),
+        annotations: readOnlyAnnotations,
+        _meta: {
+          ui: {
+            resourceUri: uris.global,
+            visibility: ["model", "app"]
+          }
+        }
+      },
       {
         name: "connector_app",
         title: sidebarTitle,
@@ -8346,7 +8983,7 @@ var ConnectorMcpServer = class {
         _meta: {
           ui: {
             resourceUri: uris.global,
-            visibility: ["app"]
+            visibility: this.isWorkBuddyPrimary() ? ["model", "app"] : ["app"]
           },
           "openai/ui": {
             entrypoints: [{ type: "global" }]
@@ -8649,6 +9286,35 @@ var ConnectorMcpServer = class {
       }
     ];
   }
+  async readResourceAsync(uri) {
+    if (!this.isWorkBuddyPrimary()) {
+      return this.readResource(uri);
+    }
+    const uris = mcpAppUrisForEdition(this.config.edition);
+    const known = uri === uris.global || uri === uris.thread || uri === uris.widget || /^ui:\/\/engiaxis-connector\/(?:[a-z]+\/)?(global|thread|widget)-v[\w.-]+$/.test(uri);
+    if (!known) return null;
+    const loopback = await this.ensureWorkBuddyLoopback();
+    return {
+      contents: [
+        {
+          uri,
+          mimeType: MCP_APP_MIME_TYPE,
+          text: renderWorkBuddyShellHtml(this.config.edition, loopback.url),
+          _meta: {
+            ui: {
+              prefersBorder: false,
+              csp: {
+                frameDomains: ["http://127.0.0.1:*", loopback.origin],
+                connectDomains: ["http://127.0.0.1:*", loopback.origin],
+                resourceDomains: ["http://127.0.0.1:*", loopback.origin]
+              },
+              permissions: {}
+            }
+          }
+        }
+      ]
+    };
+  }
   readResource(uri) {
     const uris = mcpAppUrisForEdition(this.config.edition);
     const entries = [
@@ -8721,7 +9387,25 @@ var ConnectorMcpServer = class {
     };
   }
   async buildStatusPayload() {
-    const adapters = await this.provisioner.listEditionAdapters();
+    const rawAdapters = await this.provisioner.listEditionAdapters();
+    const managedByName = this.dshBridge ? new Map(this.dshBridge.listManagedServers().map((row) => [row.name, row])) : null;
+    const adapters = managedByName ? rawAdapters.map((adapter) => {
+      const row = resolveAdapterHostServerNames(adapter.id).map((alias) => managedByName.get(alias)).find(Boolean);
+      const toolCount = row?.status.state === "connected" && typeof row.status.toolCount === "number" ? row.status.toolCount : adapter.toolCount;
+      const hostConfigured = Boolean(row?.configured);
+      const hostEnabled = Boolean(row?.configured && row.status.state !== "disabled");
+      const connected = Boolean(row?.configured && row.status.state === "connected");
+      return {
+        ...adapter,
+        hostConfigured,
+        hostEnabled,
+        connected,
+        mcpStatus: row?.status.state ?? "unregistered",
+        ...row ? { hostServerName: row.name, hostTransport: "stdio" } : {},
+        ...row?.status.lastError ? { mcpError: row.status.lastError } : {},
+        toolCount
+      };
+    }) : rawAdapters;
     const license = this.resolveLicenseState();
     const adapterIds = adaptersForEdition(this.config.edition).map((a) => a.id);
     const hosts = detectAgentHosts(adapterIds, { codexConfigPath: this.resolveTargetCodexConfigPath() });
@@ -8743,15 +9427,44 @@ var ConnectorMcpServer = class {
   resolveTargetAntigravityConfigPath() {
     return this.config.antigravityConfigPath ?? resolveAntigravityMcpConfigPath();
   }
+  resolveTargetWorkBuddyConfigPath() {
+    return this.config.workbuddyConfigPath ?? resolveWorkBuddyMcpJsonPath();
+  }
   isAntigravityPrimary() {
     return this.config.primaryHost === "antigravity";
+  }
+  isWorkBuddyPrimary() {
+    return this.config.primaryHost === "workbuddy";
+  }
+  isDshPrimary() {
+    return this.config.primaryHost === "dsh";
   }
   collectSyncableHostServers(options = {}) {
     const includeDisabled = options.includeDisabled ?? false;
     const registry = this.provisioner.readRegistry();
     const allowedIds = adaptersForEdition(this.config.edition).map((a) => a.id);
     const allowed = new Set(allowedIds);
-    const hostRead = this.isAntigravityPrimary() ? existsSync10(this.resolveTargetAntigravityConfigPath()) ? readAntigravityMcpServers(this.resolveTargetAntigravityConfigPath()) : null : existsSync10(this.resolveTargetCodexConfigPath()) ? readChatGptDesktopMcpServers(this.resolveTargetCodexConfigPath()) : null;
+    if (this.isDshPrimary()) {
+      const managedByName = this.dshBridge ? new Map(this.dshBridge.listManagedServers().map((row) => [row.name, row])) : null;
+      const out = [];
+      for (const record of Object.values(registry)) {
+        if (!allowed.has(record.id) || !existsSync10(record.command)) continue;
+        const row = managedByName ? resolveAdapterHostServerNames(record.id).map((alias) => managedByName.get(alias)).find(Boolean) : void 0;
+        const enabled = row ? row.configured && row.status.state !== "disabled" : true;
+        if (!includeDisabled && !enabled) continue;
+        out.push({
+          name: row?.name ?? record.id,
+          transport: "stdio",
+          command: record.command,
+          args: record.args,
+          cwd: record.cwd,
+          env: record.env,
+          enabled
+        });
+      }
+      return out;
+    }
+    const hostRead = this.isAntigravityPrimary() ? existsSync10(this.resolveTargetAntigravityConfigPath()) ? readAntigravityMcpServers(this.resolveTargetAntigravityConfigPath()) : null : this.isWorkBuddyPrimary() ? existsSync10(this.resolveTargetWorkBuddyConfigPath()) ? readWorkBuddyMcpServers(this.resolveTargetWorkBuddyConfigPath()) : null : existsSync10(this.resolveTargetCodexConfigPath()) ? readChatGptDesktopMcpServers(this.resolveTargetCodexConfigPath()) : null;
     const existingHost = hostRead && hostRead.exists ? new Map(hostRead.servers.map((s) => [s.name, s])) : null;
     const byCanonicalId = /* @__PURE__ */ new Map();
     for (const record of Object.values(registry)) {
@@ -8906,8 +9619,13 @@ var ConnectorMcpServer = class {
       content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
       structuredContent: data
     });
-    if (name === "connector_app" || name === "connector_panel" || name === "connector_status") {
-      return jsonText(await this.buildStatusPayload());
+    if (name === "connector_open_ui" || name === "connector_app" || name === "connector_panel" || name === "connector_status") {
+      const statusPayload = await this.buildStatusPayload();
+      if (this.isWorkBuddyPrimary() && (name === "connector_open_ui" || name === "connector_app" || name === "connector_panel")) {
+        const loopback = await this.ensureWorkBuddyLoopback();
+        return jsonText({ ...statusPayload, uiUrl: loopback.url });
+      }
+      return jsonText(statusPayload);
     }
     if (name === "connector_detect") {
       const softwareId = typeof rawArgs.software_id === "string" ? rawArgs.software_id : void 0;
@@ -8943,10 +9661,26 @@ var ConnectorMcpServer = class {
       if (!outcome.ok) {
         return jsonText({ ...outcome, stages }, true);
       }
-      const defaultSync = this.isAntigravityPrimary() ? "antigravity" : this.config.codexConfigPath ? "chatgpt" : "none";
+      const defaultSync = this.isDshPrimary() ? "dsh" : this.isAntigravityPrimary() ? "antigravity" : this.isWorkBuddyPrimary() ? "workbuddy" : this.config.codexConfigPath ? "chatgpt" : "none";
       const syncHost = typeof rawArgs.sync_host === "string" ? rawArgs.sync_host : defaultSync;
       const dshProfile = typeof rawArgs.dsh_profile === "string" ? rawArgs.dsh_profile : "desktop";
-      const hostSync = syncHost !== "none" ? this.syncSingleHostServer(outcome.record, syncHost, dshProfile) : void 0;
+      let hostSync;
+      if (this.isDshPrimary() && this.dshBridge && (syncHost === "dsh" || syncHost === "detected" || syncHost === "all")) {
+        const dshRes = await this.dshBridge.upsertServer(outcome.record);
+        hostSync = { synced: dshRes.ok, count: dshRes.ok ? 1 : 0, targets: { dsh: dshRes } };
+      } else if (syncHost === "workbuddy" && this.config.workbuddyConfigPath) {
+        const wbRes = syncWorkBuddyDesktopConfig([{
+          name: outcome.record.id,
+          command: outcome.record.command,
+          args: outcome.record.args,
+          cwd: outcome.record.cwd,
+          env: outcome.record.env,
+          enabled: true
+        }], this.config.workbuddyConfigPath);
+        hostSync = { synced: true, count: 1, targets: { workbuddy: wbRes } };
+      } else if (syncHost !== "none") {
+        hostSync = this.syncSingleHostServer(outcome.record, syncHost, dshProfile);
+      }
       this.provisioner.saveProbeCache(
         outcome.record.id,
         { command: outcome.record.command, args: outcome.record.args, cwd: outcome.record.cwd, env: outcome.record.env },
@@ -8962,7 +9696,42 @@ var ConnectorMcpServer = class {
       }
       const id = softwareId;
       const current = await this.provisioner.inspectAdapter(id);
-      if (this.isAntigravityPrimary()) {
+      if (this.isDshPrimary() && this.dshBridge) {
+        const existingRow = this.dshBridge.listManagedServers().find((r) => r.name === id && r.configured);
+        if (existingRow) {
+          const toggled = await this.dshBridge.toggleServer(id, enabled);
+          if (!toggled.ok) {
+            return jsonText({ ok: false, error: toggled.error ?? `Failed to toggle "${id}" in DeepSeek Harness.` }, true);
+          }
+        } else if (enabled) {
+          const record = this.provisioner.readRegistry()[id];
+          if (!record || !existsSync10(record.command)) {
+            return jsonText({ ok: false, error: `Software "${softwareId}" is not configured yet. Run connector_setup first.` }, true);
+          }
+          const upserted = await this.dshBridge.upsertServer(record);
+          if (!upserted.ok) {
+            return jsonText({ ok: false, error: upserted.error ?? `Failed to register "${id}" in DeepSeek Harness.` }, true);
+          }
+        }
+      } else if (this.isWorkBuddyPrimary()) {
+        const wbPath = this.resolveTargetWorkBuddyConfigPath();
+        if (current.hostConfigured && current.hostServerName) {
+          toggleWorkBuddyMcpServer(current.hostServerName, enabled, wbPath);
+        } else if (enabled) {
+          const record = this.provisioner.readRegistry()[id];
+          if (!record || !existsSync10(record.command)) {
+            return jsonText({ ok: false, error: `Software "${softwareId}" is not configured yet. Run connector_setup first.` }, true);
+          }
+          syncWorkBuddyDesktopConfig([{
+            name: record.id,
+            command: record.command,
+            args: record.args,
+            cwd: record.cwd,
+            env: record.env,
+            enabled: true
+          }], wbPath);
+        }
+      } else if (this.isAntigravityPrimary()) {
         const explicitAgPath = this.config.antigravityConfigPath ?? void 0;
         if (current.hostConfigured && current.hostServerName) {
           toggleAntigravityMcpServer(current.hostServerName, enabled, explicitAgPath);
@@ -9010,7 +9779,16 @@ var ConnectorMcpServer = class {
         return jsonText({ ok: false, error: `Software "${softwareId}" is not included in this edition.` }, true);
       }
       const id = softwareId;
-      if (this.isAntigravityPrimary()) {
+      if (this.isDshPrimary() && this.dshBridge) {
+        const removed = await this.dshBridge.removeServer(id);
+        if (!removed.ok) {
+          return jsonText({ ok: false, error: removed.error ?? `Failed to remove "${id}" from DeepSeek Harness.` }, true);
+        }
+      } else if (this.isWorkBuddyPrimary()) {
+        if (this.config.workbuddyConfigPath !== null) {
+          removeWorkBuddyMcpServers(resolveAdapterHostServerNames(id), this.resolveTargetWorkBuddyConfigPath());
+        }
+      } else if (this.isAntigravityPrimary()) {
         if (this.config.antigravityConfigPath !== null) {
           removeAntigravityMcpServers(resolveAdapterHostServerNames(id), this.config.antigravityConfigPath ?? void 0);
         }
@@ -9031,6 +9809,22 @@ var ConnectorMcpServer = class {
         return jsonText({ ok: false, error: `Software "${softwareId}" is not included in this edition.` }, true);
       }
       const id = softwareId;
+      if (this.dshBridge?.probeServer) {
+        const dshProbe = await this.dshBridge.probeServer(id);
+        if (dshProbe !== null) {
+          return jsonText({
+            ok: dshProbe.ok,
+            software_id: softwareId,
+            probe: {
+              ok: dshProbe.ok,
+              durationMs: dshProbe.durationMs ?? 0,
+              toolNames: dshProbe.toolNames,
+              tools: [],
+              ...dshProbe.error ? { error: dshProbe.error } : {}
+            }
+          }, !dshProbe.ok);
+        }
+      }
       const status = await this.provisioner.inspectAdapter(id);
       if (status.launch) {
         const probe = await probeMcpStdio(status.launch, { timeoutMs: this.config.probeTimeoutMs });
@@ -9212,7 +10006,7 @@ var ConnectorMcpServer = class {
     }
     if (method === "resources/read") {
       const uri = typeof request.params?.uri === "string" ? request.params.uri : "";
-      const res = this.readResource(uri);
+      const res = await this.readResourceAsync(uri);
       if (!res) {
         return {
           jsonrpc: "2.0",
@@ -9260,13 +10054,13 @@ var ConnectorMcpServer = class {
 };
 
 // packages/mcp-server/src/sidecar-server.ts
-import { execFileSync } from "node:child_process";
-import { timingSafeEqual } from "node:crypto";
+import { execFileSync as execFileSync2 } from "node:child_process";
+import { timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 import { existsSync as existsSync11, readFileSync as readFileSync9 } from "node:fs";
-import { createServer } from "node:http";
+import { createServer as createServer2 } from "node:http";
 import { homedir as homedir6 } from "node:os";
 import { join as join10 } from "node:path";
-var MAX_BODY_BYTES = 128 * 1024;
+var MAX_BODY_BYTES2 = 128 * 1024;
 var FALLBACK_PRELOAD_JS = [
   "(function(){",
   "  const params = new URLSearchParams(window.location.search);",
@@ -9296,19 +10090,19 @@ function loadOfficialPreloadJs(env) {
   }
   return FALLBACK_PRELOAD_JS;
 }
-function sendJson(res, status, payload) {
+function sendJson2(res, status, payload) {
   res.statusCode = status;
   res.setHeader("content-type", "application/json; charset=utf-8");
   res.setHeader("cache-control", "no-store");
   res.end(JSON.stringify(payload));
 }
-async function readJsonBody(req) {
+async function readJsonBody2(req) {
   const chunks = [];
   let total = 0;
   for await (const raw of req) {
     const buf = raw;
     total += buf.byteLength;
-    if (total > MAX_BODY_BYTES) throw new Error("Request body too large.");
+    if (total > MAX_BODY_BYTES2) throw new Error("Request body too large.");
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
@@ -9328,7 +10122,7 @@ function execAgentApi(args, env, projectId) {
   if (projectId) childEnv.ANTIGRAVITY_PROJECT_ID = projectId;
   const file = exe || "agentapi";
   const execArgs = exe ? ["agentapi", ...args] : [...args];
-  const out = execFileSync(file, execArgs, { encoding: "utf8", env: childEnv, windowsHide: true });
+  const out = execFileSync2(file, execArgs, { encoding: "utf8", env: childEnv, windowsHide: true });
   return out.trim() ? JSON.parse(out) : {};
 }
 async function startSidecarServer(config, options = {}) {
@@ -9357,9 +10151,9 @@ async function startSidecarServer(config, options = {}) {
     const providedBuf = Buffer.from(provided, "utf8");
     const expectedBuf = Buffer.from(cleanToken, "utf8");
     if (providedBuf.length !== expectedBuf.length) return false;
-    return timingSafeEqual(providedBuf, expectedBuf);
+    return timingSafeEqual2(providedBuf, expectedBuf);
   };
-  const server = createServer((req, res) => {
+  const server = createServer2((req, res) => {
     void (async () => {
       const url = new URL(req.url ?? "/", `http://${host}`);
       try {
@@ -9378,12 +10172,12 @@ async function startSidecarServer(config, options = {}) {
           return;
         }
         if (!isAuthorized(req, url)) {
-          sendJson(res, 401, { error: "unauthorized" });
+          sendJson2(res, 401, { error: "unauthorized" });
           return;
         }
         if (req.method === "GET" && url.pathname === "/api/status") {
           const statusRes = await mcpServer.callTool("connector_status", {});
-          sendJson(res, 200, {
+          sendJson2(res, 200, {
             version: CONNECTOR_VERSION,
             host: "antigravity",
             ...statusRes.structuredContent ?? {}
@@ -9391,58 +10185,58 @@ async function startSidecarServer(config, options = {}) {
           return;
         }
         if (req.method === "POST" && url.pathname === "/api/tool") {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody2(req);
           const name = typeof body.name === "string" ? body.name.trim() : "";
           if (!name) {
-            sendJson(res, 400, { isError: true, error: "Missing tool name." });
+            sendJson2(res, 400, { isError: true, error: "Missing tool name." });
             return;
           }
           const rawArgs = body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments) ? body.arguments : {};
           const result = await mcpServer.callTool(name, rawArgs);
-          sendJson(res, 200, result);
+          sendJson2(res, 200, result);
           return;
         }
         if (req.method === "POST" && url.pathname === "/_sidecar/send-message") {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody2(req);
           const convId = typeof body.conversationId === "string" ? body.conversationId : "";
           const message = typeof body.message === "string" ? body.message : "";
           const title = typeof body.title === "string" ? body.title : void 0;
           const projectId = typeof body.projectId === "string" ? body.projectId : void 0;
           if (!convId || !message) {
-            sendJson(res, 400, { error: "conversationId and message are required." });
+            sendJson2(res, 400, { error: "conversationId and message are required." });
             return;
           }
           const args = ["send-message"];
           if (title) args.push("--title", title);
           args.push(convId, message);
-          sendJson(res, 200, execAgentApi(args, env, projectId));
+          sendJson2(res, 200, execAgentApi(args, env, projectId));
           return;
         }
         if (req.method === "POST" && url.pathname === "/_sidecar/new-conversation") {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody2(req);
           const message = typeof body.message === "string" ? body.message : "";
           const model = typeof body.model === "string" && body.model ? body.model : "flash";
           const projectId = typeof body.projectId === "string" ? body.projectId : void 0;
           if (!message) {
-            sendJson(res, 400, { error: "message is required." });
+            sendJson2(res, 400, { error: "message is required." });
             return;
           }
-          sendJson(res, 200, execAgentApi(["new-conversation", "--model", model, message], env, projectId));
+          sendJson2(res, 200, execAgentApi(["new-conversation", "--model", model, message], env, projectId));
           return;
         }
         if (req.method === "POST" && url.pathname === "/_sidecar/get-conversation-metadata") {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody2(req);
           const convId = typeof body.conversationId === "string" ? body.conversationId : "";
           if (!convId) {
-            sendJson(res, 400, { error: "conversationId is required." });
+            sendJson2(res, 400, { error: "conversationId is required." });
             return;
           }
-          sendJson(res, 200, execAgentApi(["get-conversation-metadata", convId], env));
+          sendJson2(res, 200, execAgentApi(["get-conversation-metadata", convId], env));
           return;
         }
-        sendJson(res, 404, { error: "Not found" });
+        sendJson2(res, 404, { error: "Not found" });
       } catch (err) {
-        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+        sendJson2(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }
     })();
   });
@@ -9460,8 +10254,8 @@ async function startSidecarServer(config, options = {}) {
 }
 
 // packages/mcp-server/src/wizard-server.ts
-import { createServer as createServer2 } from "node:http";
-function sendJson2(res, status, payload) {
+import { createServer as createServer3 } from "node:http";
+function sendJson3(res, status, payload) {
   res.statusCode = status;
   res.setHeader("content-type", "application/json; charset=utf-8");
   res.setHeader("cache-control", "no-store");
@@ -9662,7 +10456,7 @@ async function startWizardServer(config, options = {}) {
   const provisioner = new ConnectorProvisioner(config);
   const editionSpec = EDITION_SPECS[config.edition];
   const html = renderWizardHtml(editionSpec.nameZh, editionSpec.slug);
-  const server = createServer2((req, res) => {
+  const server = createServer3((req, res) => {
     void (async () => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       try {
@@ -9679,7 +10473,7 @@ async function startWizardServer(config, options = {}) {
           const verified = verifyLicense(activeKey, pubKey);
           const license = devBypass ? { activated: true, edition: config.edition, customer: "Developer Mode", expiresAt: null, machineFingerprint: computeMachineFingerprint() } : verified.valid ? { activated: true, licenseId: verified.payload.id, edition: verified.payload.edition, customer: verified.payload.customer, expiresAt: verified.payload.expiresAt, machineFingerprint: computeMachineFingerprint() } : { activated: false, code: verified.code, message: verified.message, machineFingerprint: computeMachineFingerprint() };
           const adapters = await provisioner.listEditionAdapters();
-          sendJson2(res, 200, { edition: editionSpec, homeDir: config.homeDir, license, adapters });
+          sendJson3(res, 200, { edition: editionSpec, homeDir: config.homeDir, license, adapters });
           return;
         }
         if (req.method === "POST" && url.pathname === "/api/license") {
@@ -9691,18 +10485,18 @@ async function startWizardServer(config, options = {}) {
             publicKeyPem: config.publicKeyPem,
             activationApiUrl: config.activationApiUrl
           });
-          sendJson2(res, outcome.ok ? 200 : 400, outcome);
+          sendJson3(res, outcome.ok ? 200 : 400, outcome);
           return;
         }
         if (req.method === "POST" && url.pathname === "/api/setup") {
           const body = await readJson(req);
           const id = typeof body.id === "string" ? body.id : void 0;
           if (!id || !isAdapterInEdition(id, config.edition)) {
-            sendJson2(res, 400, { ok: false, stage: "license", detail: "Software adapter is not part of this edition." });
+            sendJson3(res, 400, { ok: false, stage: "license", detail: "Software adapter is not part of this edition." });
             return;
           }
           const outcome = await provisioner.setup(id);
-          sendJson2(res, outcome.ok ? 200 : 400, outcome);
+          sendJson3(res, outcome.ok ? 200 : 400, outcome);
           return;
         }
         if (req.method === "POST" && url.pathname === "/api/sync-host") {
@@ -9715,7 +10509,7 @@ async function startWizardServer(config, options = {}) {
           const allowed = new Set(allowedIds);
           const servers = Object.values(registry).filter((r) => allowed.has(r.id)).map((r) => ({ name: r.id, command: r.command, args: r.args, cwd: r.cwd, env: r.env, enabled: true }));
           if (servers.length === 0) {
-            sendJson2(res, 200, { synced: false, message: "\u8BF7\u5148\u81F3\u5C11\u914D\u7F6E\u4E00\u4E2A\u5DE5\u7A0B\u8F6F\u4EF6\u9002\u914D\u5668\u3002" });
+            sendJson3(res, 200, { synced: false, message: "\u8BF7\u5148\u81F3\u5C11\u914D\u7F6E\u4E00\u4E2A\u5DE5\u7A0B\u8F6F\u4EF6\u9002\u914D\u5668\u3002" });
             return;
           }
           const targets = {};
@@ -9728,12 +10522,12 @@ async function startWizardServer(config, options = {}) {
             const list = host2 === "detected" ? detected : detected.length > 0 ? detected : ALL_AGENT_HOSTS.slice(0, 3);
             for (const h of list) targets[h] = syncAgentHost(h, servers, { dshProfile });
           }
-          sendJson2(res, 200, { synced: Object.keys(targets).length > 0, count: servers.length, targets });
+          sendJson3(res, 200, { synced: Object.keys(targets).length > 0, count: servers.length, targets });
           return;
         }
-        sendJson2(res, 404, { error: "Not found" });
+        sendJson3(res, 404, { error: "Not found" });
       } catch (err) {
-        sendJson2(res, 500, { error: err instanceof Error ? err.message : String(err) });
+        sendJson3(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }
     })();
   });
@@ -9766,7 +10560,7 @@ async function main() {
   const publicKeyPath = readFlag(args, "--public-key");
   if (publicKeyPath) process.env.ENGIAXIS_PUBLIC_KEY_PATH = publicKeyPath;
   const primaryHostRaw = readFlag(args, "--primary-host") ?? process.env.ENGIAXIS_PRIMARY_HOST;
-  const primaryHost = primaryHostRaw === "antigravity" || command === "sidecar" ? "antigravity" : "chatgpt";
+  const primaryHost = primaryHostRaw === "antigravity" || command === "sidecar" ? "antigravity" : primaryHostRaw === "dsh" ? "dsh" : primaryHostRaw === "workbuddy" ? "workbuddy" : "chatgpt";
   const config = createDefaultConfig({
     edition,
     primaryHost,
