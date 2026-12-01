@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+> **仓库已统一迁移 / Repository Consolidated**
+>
+> EngiAxis Connector 现已整合 **ChatGPT Desktop、DeepSeek Harness、Antigravity 2.0、WorkBuddy Desktop** 四端至单一官方仓库：**https://github.com/Cai-aa/EngiAxis-Connector**。
+> 新用户请直接使用 https://github.com/Cai-aa/EngiAxis-Connector（本仓库将继续保留 1.1.8 成品以兼容旧链接）。
+
 # EngiAxis Connector — ChatGPT Desktop / Codex Plugin Marketplace
 
 Version: **v1.1.8**
