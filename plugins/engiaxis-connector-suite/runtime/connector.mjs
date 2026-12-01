@@ -204,15 +204,21 @@ var SOFTWARE_CATALOG = [
     platformWindowsOnly: true,
     sourceUrl: `${CAD_REPO}/Creo`,
     bridgePort: 9056,
-    prerequisitesEn: "Licensed Windows PTC Creo Parametric (Creo 7\u201313+) with CREOSON running on loopback HTTP port 9056 (optional native Toolkit providers via --provider).",
-    prerequisitesZh: "\u9700\u5B89\u88C5\u6B63\u7248 Windows PTC Creo Parametric\uFF08Creo 7\u201313+\uFF09\u5E76\u542F\u52A8\u672C\u5730 CREOSON \u670D\u52A1\uFF08\u7AEF\u53E3 9056\uFF09\uFF1B\u53EF\u9009\u914D\u7F6E\u539F\u751F Toolkit \u540E\u7AEF\u3002",
-    capabilities: ["Parametric parts & dimensions", "Assemblies & Family Tables", "Drawings & STEP/PDF export", "CREOSON (177 tools) & Windchill"],
+    prerequisitesEn: "Licensed Windows PTC Creo Parametric (Creo 7\u201313+) with CREOSON running on http://127.0.0.1:9056/creoson. Creo MCP v0.8.0 provides 134 built-in CREOSON/Windchill tools and unlocks up to 188 tools with optional --provider and --toolkit-skeleton-helper native Toolkit backends.",
+    prerequisitesZh: "\u9700\u5B89\u88C5\u6B63\u7248 Windows PTC Creo Parametric\uFF08Creo 7\u201313+\uFF09\u5E76\u542F\u52A8\u672C\u5730 CREOSON \u670D\u52A1\uFF08\u7AEF\u53E3 9056\uFF09\u3002Creo MCP v0.8.0 \u5185\u7F6E 134 \u4E2A CREOSON / Windchill \u5DE5\u5177\uFF0C\u53EF\u9009\u914D\u7F6E --provider \u4E0E Pro/TOOLKIT \u52A9\u624B\u89E3\u9501\u6700\u9AD8 188 \u4E2A\u539F\u751F\u5EFA\u6A21\u3001\u66F2\u9762\u3001\u9AA8\u67B6\u4E0E\u5DE5\u7A0B\u56FE\u5DE5\u5177\u3002",
+    capabilities: [
+      "Creo MCP v0.8.0 (134 built-in / up to 188 tools)",
+      "CREOSON parts, assemblies, drawings & Windchill",
+      "Native Toolkit builds, airfoils, surfaces & sheet metal",
+      "Skeletons, body partition, shrinkwrap & multi-model variants"
+    ],
     iconFile: null,
     source: {
       repo: "CAD-Agent-Hub",
       localRepoAliases: ["CAD-Agent-HUb"],
       repoSubpath: "MCP/Creo",
-      bundledDir: "creo"
+      bundledDir: "creo",
+      minSourceVersion: "0.8.0"
     },
     launch: {
       kind: "python-module",
@@ -1876,6 +1882,43 @@ function parseQuotedArrayItems(body) {
       items.push(trimmed);
   }
   return items;
+}
+function parsePyprojectVersion(tomlText) {
+  let inProject = false;
+  for (const rawLine of tomlText.split(/\r?\n/u)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (line === "")
+      continue;
+    if (line.startsWith("[") && line.endsWith("]")) {
+      inProject = line.slice(1, -1).trim() === "project";
+      continue;
+    }
+    if (!inProject)
+      continue;
+    const match = /^version\s*=\s*["']([^"']+)["']$/u.exec(line);
+    if (match?.[1])
+      return match[1].trim();
+  }
+  return void 0;
+}
+function compareSemver(a, b) {
+  const parse = (value) => {
+    const core = value.trim().replace(/^v/iu, "").split(/[-+]/u)[0] ?? "";
+    return core.split(".").map((part) => {
+      const n = Number.parseInt(part, 10);
+      return Number.isFinite(n) ? n : 0;
+    });
+  };
+  const left = parse(a);
+  const right = parse(b);
+  const len = Math.max(left.length, right.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const l = left[i] ?? 0;
+    const r = right[i] ?? 0;
+    if (l !== r)
+      return l > r ? 1 : -1;
+  }
+  return 0;
 }
 function parsePyprojectDependencies(tomlText) {
   let inProject = false;
@@ -4164,6 +4207,35 @@ function validateSourceDir(dir, spec) {
   const ok = existsSync9(entry) || launch.buildCommand !== void 0 && existsSync9(pkgJson);
   return { checkOk: ok, launchArgs: [entry] };
 }
+function readSourcePackageVersion(dir, spec) {
+  if (spec.runtime === "python") {
+    const pyproject = join9(dir, "pyproject.toml");
+    if (!existsSync9(pyproject))
+      return void 0;
+    try {
+      return parsePyprojectVersion(readFileSync8(pyproject, "utf8"));
+    } catch {
+      return void 0;
+    }
+  }
+  const pkgDir = spec.launch?.kind === "node-script" && spec.launch.packageDir ? join9(dir, spec.launch.packageDir) : dir;
+  const pkgJson = join9(pkgDir, "package.json");
+  if (!existsSync9(pkgJson))
+    return void 0;
+  try {
+    const parsed = JSON.parse(readFileSync8(pkgJson, "utf8"));
+    return typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function sourceVersionSatisfies(actual, minimum) {
+  if (!minimum)
+    return true;
+  if (!actual)
+    return false;
+  return compareSemver(actual, minimum) >= 0;
+}
 function ensureAdsBridgeConfig(runtimeDir, homeDir) {
   const configPath = join9(runtimeDir, "bridge_config.json");
   mkdirSync6(runtimeDir, { recursive: true });
@@ -4341,6 +4413,7 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
     const effectiveBridgePort = spec.bridgePort ?? (matched?.transport === "http" ? parseLoopbackHttpPort(matched.url) : void 0);
     const bridgeReady = effectiveBridgePort ? await probeTcpPort(effectiveBridgePort) : null;
     const bridgeDetail = effectiveBridgePort ? `127.0.0.1:${effectiveBridgePort} TCP ${bridgeReady ? "open" : "unreachable"}` : matched?.transport === "http" && matched.url ? matched.url : "not-required";
+    const sourceVersion = (recordMatchesLaunch && record?.sourceVersion) ?? (recordMatchesLaunch && record?.sourceDir ? readSourcePackageVersion(record.sourceDir, spec) : void 0) ?? (matched?.cwd ? readSourcePackageVersion(matched.cwd, spec) : void 0);
     return {
       id: spec.id,
       title: spec.title,
@@ -4351,6 +4424,8 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
       integration: spec.integration,
       runtime: spec.runtime,
       sourceUrl: spec.sourceUrl,
+      ...sourceVersion ? { sourceVersion } : {},
+      ...spec.source?.minSourceVersion ? { minSourceVersion: spec.source.minSourceVersion } : {},
       prerequisitesEn: spec.prerequisitesEn,
       prerequisitesZh: spec.prerequisitesZh,
       capabilities: spec.capabilities,
@@ -4429,7 +4504,7 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
       };
     }
     options.onStage?.("source");
-    const resolvedSource = await this.resolveSource(spec, options.signal);
+    const resolvedSource = await this.resolveSource(spec, options.signal, options.forceRefresh ?? false);
     if (!resolvedSource.ok) {
       return { ok: false, id, stage: "source", code: "source-unavailable", detail: resolvedSource.detail };
     }
@@ -4480,6 +4555,7 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
       env: launch.env,
       sourceOrigin: resolvedSource.sourceOrigin,
       sourceDir: resolvedSource.sourceDir,
+      ...resolvedSource.sourceVersion ? { sourceVersion: resolvedSource.sourceVersion } : {},
       runtimeDir: runtime.runtimeDir,
       toolCount: probe.toolNames.length,
       toolNames: probe.toolNames,
@@ -4488,11 +4564,12 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
     this.saveRecord(record);
     return { ok: true, id, record, probe };
   }
-  async resolveSource(spec, signal) {
+  async resolveSource(spec, signal, forceRefresh = false) {
     const source = spec.source;
     if (!source) {
       return { ok: false, detail: `${spec.title} does not have an automated MCP source package yet.` };
     }
+    const minVersion = source.minSourceVersion;
     const repoNames = [source.repo, ...source.localRepoAliases ?? []];
     for (const root of this.config.hubRoots) {
       const candidates = [
@@ -4502,10 +4579,12 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
       for (const candidate of candidates) {
         const checked = validateSourceDir(candidate, spec);
         if (checked.checkOk) {
+          const sourceVersion = readSourcePackageVersion(candidate, spec);
           return {
             ok: true,
             sourceDir: candidate,
             sourceOrigin: "local",
+            ...sourceVersion ? { sourceVersion } : {},
             launchArgs: checked.launchArgs,
             ...checked.pythonPath ? { pythonPath: checked.pythonPath } : {}
           };
@@ -4516,16 +4595,23 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
       const bundledSource = join9(this.config.bundledMcpDir, spec.source.bundledDir);
       const checked = validateSourceDir(bundledSource, spec);
       if (checked.checkOk) {
+        const bundledVersion = readSourcePackageVersion(bundledSource, spec);
         const writableCopy = join9(this.sourcesDir, "bundled", spec.id);
-        if (!existsSync9(writableCopy)) {
+        const existingCheck = existsSync9(writableCopy) ? validateSourceDir(writableCopy, spec) : void 0;
+        const existingVersion = existingCheck?.checkOk ? readSourcePackageVersion(writableCopy, spec) : void 0;
+        const needsCopy = !existingCheck?.checkOk || forceRefresh || !sourceVersionSatisfies(existingVersion, minVersion) || Boolean(bundledVersion && (!existingVersion || compareSemver(bundledVersion, existingVersion) > 0));
+        if (needsCopy) {
+          await rm(writableCopy, { recursive: true, force: true });
           await mkdir2(dirname10(writableCopy), { recursive: true });
           await cp(bundledSource, writableCopy, { recursive: true });
         }
         const copiedCheck = validateSourceDir(writableCopy, spec);
+        const sourceVersion = readSourcePackageVersion(writableCopy, spec);
         return {
           ok: true,
           sourceDir: writableCopy,
           sourceOrigin: "bundled",
+          ...sourceVersion ? { sourceVersion } : {},
           launchArgs: copiedCheck.launchArgs,
           ...copiedCheck.pythonPath ? { pythonPath: copiedCheck.pythonPath } : {}
         };
@@ -4533,11 +4619,14 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
     }
     const cachedDir = join9(this.sourcesDir, spec.source.repo, ...spec.source.repoSubpath.split("/"));
     const cachedCheck = validateSourceDir(cachedDir, spec);
-    if (cachedCheck.checkOk) {
+    const cachedVersion = cachedCheck.checkOk ? readSourcePackageVersion(cachedDir, spec) : void 0;
+    const cacheSatisfiesMinimum = cachedCheck.checkOk && sourceVersionSatisfies(cachedVersion, minVersion);
+    if (!forceRefresh && cacheSatisfiesMinimum) {
       return {
         ok: true,
         sourceDir: cachedDir,
         sourceOrigin: "github",
+        ...cachedVersion ? { sourceVersion: cachedVersion } : {},
         launchArgs: cachedCheck.launchArgs,
         ...cachedCheck.pythonPath ? { pythonPath: cachedCheck.pythonPath } : {}
       };
@@ -4549,6 +4638,16 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
     try {
       const response = await fetch(archiveUrl, { signal: downloadSignal });
       if (!response.ok || !response.body) {
+        if (forceRefresh && cacheSatisfiesMinimum) {
+          return {
+            ok: true,
+            sourceDir: cachedDir,
+            sourceOrigin: "github",
+            ...cachedVersion ? { sourceVersion: cachedVersion } : {},
+            launchArgs: cachedCheck.launchArgs,
+            ...cachedCheck.pythonPath ? { pythonPath: cachedCheck.pythonPath } : {}
+          };
+        }
         return { ok: false, detail: `Archive HTTP ${response.status} from ${archiveUrl}` };
       }
       await rm(stagingDir, { recursive: true, force: true });
@@ -4567,15 +4666,27 @@ var ConnectorProvisioner = class _ConnectorProvisioner {
       await mkdir2(dirname10(cachedDir), { recursive: true });
       await rename(stagingDir, cachedDir);
       const finalCheck = validateSourceDir(cachedDir, spec);
+      const finalVersion = readSourcePackageVersion(cachedDir, spec);
       return {
         ok: true,
         sourceDir: cachedDir,
         sourceOrigin: "github",
+        ...finalVersion ? { sourceVersion: finalVersion } : {},
         launchArgs: finalCheck.launchArgs,
         ...finalCheck.pythonPath ? { pythonPath: finalCheck.pythonPath } : {}
       };
     } catch (err) {
       await rm(stagingDir, { recursive: true, force: true });
+      if (forceRefresh && cacheSatisfiesMinimum) {
+        return {
+          ok: true,
+          sourceDir: cachedDir,
+          sourceOrigin: "github",
+          ...cachedVersion ? { sourceVersion: cachedVersion } : {},
+          launchArgs: cachedCheck.launchArgs,
+          ...cachedCheck.pythonPath ? { pythonPath: cachedCheck.pythonPath } : {}
+        };
+      }
       return { ok: false, detail: err instanceof Error ? err.message : String(err) };
     }
   }
@@ -4725,7 +4836,7 @@ function softwareIconsForEdition(edition) {
 }
 
 // packages/mcp-server/src/mcp-app-ui.ts
-var CONNECTOR_VERSION = "1.1.7";
+var CONNECTOR_VERSION = "1.1.8";
 var MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 function mcpAppUrisForEdition(edition) {
   return {
@@ -7684,6 +7795,10 @@ function renderMcpAppHtml(edition, surface, options = {}) {
               : (isPlanned
                   ? '<span class="badge">' + esc(t('plannedSoon')) + '</span>'
                   : '<span class="badge warn">' + esc(t('notConnected')) + '</span>'));
+        const versionLabel = a.sourceVersion || a.minSourceVersion || '';
+        if (versionLabel) {
+          badgesHtml += '<span class="badge">v' + esc(versionLabel.replace(/^v/i, '')) + '</span>';
+        }
         if (a.bridgeReady === true) {
           badgesHtml += '<span class="badge ok">' + esc(t('bridgeOnline')) + (a.bridgePort ? ' :' + esc(a.bridgePort) : '') + '</span>';
         } else if (a.bridgeReady === false) {
@@ -7704,7 +7819,7 @@ function renderMcpAppHtml(edition, surface, options = {}) {
             btns.push('<button type="button" class="btn" data-modal-action="tools" data-id="' + esc(a.id) + '" ' + (busy ? 'disabled' : '') + '>' + esc(t('btnTools')) + '</button>');
           }
           if (!isPlanned) {
-            btns.push('<button type="button" class="btn" data-modal-action="setup" data-id="' + esc(a.id) + '" ' + (busy ? 'disabled' : '') + '>' + esc(t('btnReconfigure')) + '</button>');
+            btns.push('<button type="button" class="btn" data-modal-action="reconfigure" data-id="' + esc(a.id) + '" ' + (busy ? 'disabled' : '') + '>' + esc(t('btnReconfigure')) + '</button>');
           }
           btns.push('<button type="button" class="btn" data-modal-action="disable" data-id="' + esc(a.id) + '" ' + (busy ? 'disabled' : '') + '>' + esc(t('btnDisable')) + '</button>');
           btns.push('<button type="button" class="btn danger" data-modal-action="uninstall" data-id="' + esc(a.id) + '" ' + (busy ? 'disabled' : '') + '>' + esc(t('btnUninstall')) + '</button>');
@@ -7714,7 +7829,7 @@ function renderMcpAppHtml(edition, surface, options = {}) {
             '<button type="button" class="btn primary" data-modal-action="enable" data-id="' + esc(a.id) + '" ' + (busy ? 'disabled' : '') + '>' + esc(busy ? t('working') : t('btnEnable')) + '</button>',
           ];
           if (!isPlanned) {
-            btns.push('<button type="button" class="btn" data-modal-action="setup" data-id="' + esc(a.id) + '" ' + (busy ? 'disabled' : '') + '>' + esc(t('btnReconfigure')) + '</button>');
+            btns.push('<button type="button" class="btn" data-modal-action="reconfigure" data-id="' + esc(a.id) + '" ' + (busy ? 'disabled' : '') + '>' + esc(t('btnReconfigure')) + '</button>');
           }
           btns.push('<button type="button" class="btn danger" data-modal-action="uninstall" data-id="' + esc(a.id) + '" ' + (busy ? 'disabled' : '') + '>' + esc(t('btnUninstall')) + '</button>');
           actionsHtml = btns.join('');
@@ -8242,7 +8357,7 @@ function renderMcpAppHtml(edition, surface, options = {}) {
           return;
         }
 
-        if (action === 'setup' && state && state.license && !state.license.activated) {
+        if ((action === 'setup' || action === 'reconfigure') && state && state.license && !state.license.activated) {
           toast(t('needLicenseFirst'));
           const bannerInput = document.getElementById('inlineLicenseInput');
           if (activeView === 'connections' && bannerInput) bannerInput.focus();
@@ -8252,9 +8367,13 @@ function renderMcpAppHtml(edition, surface, options = {}) {
         busyIds.add(id);
         render();
         try {
-          if (action === 'setup') {
-            appendLog('\u5F00\u59CB\u914D\u7F6E ' + id + ' ...');
-            const res = await callTool('connector_setup', { software_id: id, sync_host: PRIMARY_HOST });
+          if (action === 'setup' || action === 'reconfigure') {
+            const refreshSource = action === 'reconfigure';
+            appendLog((refreshSource ? '\u6B63\u5728\u5237\u65B0\u5E76\u91CD\u65B0\u914D\u7F6E ' : '\u5F00\u59CB\u914D\u7F6E ') + id + ' ...');
+            const setupPayload = refreshSource
+              ? { software_id: id, sync_host: PRIMARY_HOST, refresh_source: true }
+              : { software_id: id, sync_host: PRIMARY_HOST };
+            const res = await callTool('connector_setup', setupPayload);
             if (res.isError || !res.data || !res.data.ok) {
               const msg = (res.data && (res.data.detail || res.data.error || res.data.message)) || '\u914D\u7F6E\u5931\u8D25';
               toast(msg);
@@ -9080,6 +9199,10 @@ var ConnectorMcpServer = class {
             dsh_profile: {
               type: "string",
               description: 'DeepSeek Harness profile name when sync_host is dsh or all (defaults to "desktop").'
+            },
+            refresh_source: {
+              type: "boolean",
+              description: "When true, re-fetch the latest upstream MCP adapter source (e.g. Creo MCP v0.8.0) instead of reusing an older cached checkout."
             }
           },
           additionalProperties: false
@@ -9655,8 +9778,10 @@ var ConnectorMcpServer = class {
         return jsonText({ ok: false, error: `Software "${softwareId}" is not included in this edition.` }, true);
       }
       const stages = [];
+      const refreshSource = rawArgs.refresh_source === true;
       const outcome = await this.provisioner.setup(softwareId, {
-        onStage: (stage) => stages.push(stage)
+        onStage: (stage) => stages.push(stage),
+        forceRefresh: refreshSource
       });
       if (!outcome.ok) {
         return jsonText({ ...outcome, stages }, true);
